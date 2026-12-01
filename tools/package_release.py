@@ -24,7 +24,7 @@ if not (dist/'BallLab.exe').is_file():
     raise SystemExit('Build BallLab.exe before packaging.')
 out = ROOT/'deliverables'
 out.mkdir(exist_ok=True)
-for name in ['使用说明.md','验证说明.md','人工标注与评估.bat']:
+for name in ['README.md','使用说明.md','验证说明.md','PROJECT_STATE.md','HANDOFF_PROMPT_CHATGPT.md','数据与资料路径.md','人工标注与评估.bat']:
     shutil.copy2(ROOT/name,dist/name)
 notices = dist/'ThirdPartyLicenses'
 notices.mkdir(exist_ok=True)
@@ -49,7 +49,7 @@ dist_entries = sorted(dist.rglob('*'))
 for p in dist_entries:
     check_release_file(p)
 
-sources = ['main.py','requirements.txt','requirements-lock.txt','使用说明.md','验证说明.md','启动程序.bat','人工标注与评估.bat','安装依赖.bat','打包分发.bat','.gitignore']
+sources = ['main.py','README.md','PROJECT_STATE.md','HANDOFF_PROMPT_CHATGPT.md','数据与资料路径.md','requirements.txt','requirements-lock.txt','使用说明.md','验证说明.md','启动程序.bat','人工标注与评估.bat','安装依赖.bat','打包分发.bat','.gitignore']
 for directory in ['balllab','tests','tools']:
     sources.extend(str(p.relative_to(ROOT)) for p in (ROOT/directory).rglob('*.py') if '__pycache__' not in p.parts)
 for rel in sources:

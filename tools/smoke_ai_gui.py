@@ -7,9 +7,10 @@ from unittest.mock import patch
 from balllab.app import BallLab, SelectionDialog
 from balllab.vision_api import VisionSettings, BallPoint
 from balllab.vision_dialog import VisionConfigDialog
+from tools._smoke_media import sample_video_path
 
 app=BallLab();app.withdraw()
-path=str(next(Path('sample_videos').glob('*.mp4')).resolve())
+path=sample_video_path()
 app.add_paths([path]);app.update()
 app.vision_settings=VisionSettings(model='mock',api_key='memory-only-test')
 point=BallPoint((530.,935.),(510.,915.,40.,40.),.9,'mock',(1080,1920))

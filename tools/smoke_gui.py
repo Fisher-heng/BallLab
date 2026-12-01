@@ -9,10 +9,11 @@ from matplotlib.backend_bases import MouseEvent
 from balllab.app import BallLab, SelectionDialog, TrackPreview
 from balllab.tracking import TrackResult, TrackingConfig
 from balllab.analysis import choose_window
+from tools._smoke_media import sample_video_path
 
 app = BallLab()
 app.update()
-path = str(next(Path('sample_videos').glob('*.mp4')).resolve())
+path = sample_video_path()
 app.add_paths([path])
 t = np.arange(0,12,1/120)
 x = 500 + 160*np.sin(2*np.pi*1.2*t)
