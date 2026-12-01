@@ -15,6 +15,34 @@ class WindowChoice:
     automatic: bool = True
 
 
+def rotate_coordinates(x, y, angle_degrees):
+    """Rotate the coordinate axes counterclockwise by angle_degrees.
+
+    Inputs are mathematical x-right/y-up coordinates, not image-down pixels.
+    Returns new arrays; if either coordinate is missing, both outputs are NaN.
+    This is a 2D rotation about the existing origin, not perspective correction.
+    """
+    try:
+        xx, yy = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+        angle_array = np.asarray(angle_degrees)
+        if angle_array.ndim != 0 or isinstance(angle_degrees, (bool, np.bool_)):
+            raise ValueError
+        angle = float(angle_array)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('坐标须为数值序列，旋转角度须为有限数值。') from exc
+    if (xx.ndim != 1 or yy.ndim != 1 or xx.shape != yy.shape or
+            np.isinf(xx).any() or np.isinf(yy).any() or not np.isfinite(angle)):
+        raise ValueError('坐标须为等长一维序列（允许NaN，不允许无穷），旋转角度须有限。')
+    radians = np.deg2rad(angle % 360.0)
+    c, s = np.cos(radians), np.sin(radians)
+    valid = np.isfinite(xx) & np.isfinite(yy)
+    rotated_x = np.full(xx.shape, np.nan, dtype=float)
+    rotated_y = np.full(yy.shape, np.nan, dtype=float)
+    rotated_x[valid] = xx[valid] * c + yy[valid] * s
+    rotated_y[valid] = -xx[valid] * s + yy[valid] * c
+    return rotated_x, rotated_y
+
+
 def longest_valid_run(t, x, y):
     """Never bridge a missing observation for period estimation."""
     valid = np.isfinite(t) & np.isfinite(x) & np.isfinite(y)
@@ -139,6 +167,142 @@ def choose_window(t, x, y):
     if short_gaps_used:
         note += ' 主频估计中仅补≤0.10s短缺口；图和CSV仍保留原缺失。'
     return WindowChoice(start, end, fx, fy, d*fx, d*fy, note)
+
+
+@dataclass(frozen=True)
+class PhaseEstimate:
+    """Cosine-fit phases at reference_time; phase_difference_pi is y minus x.
+
+    The two input arrays must already use the axes/directions the caller wishes
+    to analyse (e.g. negate image-down y for mathematical y-up). This is a
+    single-frequency fit over [fit_start, fit_end], not an instantaneous phase.
+    r2 values are descriptive fit quality, not statistical confidence levels.
+    """
+    fit_start: float
+    fit_end: float
+    reference_time: float
+    fx: float
+    fy: float
+    phase_x_pi: float
+    phase_y_pi: float
+    phase_difference_pi: float
+    r2_x: float
+    r2_y: float
+    observed_fraction: float
+
+
+@dataclass(frozen=True)
+class PhaseWindow:
+    start: float
+    end: float
+    target_pi: float
+    achieved_pi: float
+    error_pi: float
+    estimate: PhaseEstimate
+
+
+def _wrap_pi(value):
+    """Wrap angle in radians to [-pi, pi)."""
+    return (value + np.pi) % (2 * np.pi) - np.pi
+
+
+def estimate_phase(t, x, y, start, end, reference_time):
+    """Fit each axis at its own estimated frequency over an explicit interval.
+
+    Model: offset + linear drift + A*cos(2*pi*f*(t-reference_time)+phi).
+    Return wrapped phi_y - phi_x, in units of pi, at reference_time. Frequency
+    estimation may fill short gaps on a copy only; the least-squares fits use
+    original observed values only. Both the requested interval and reference
+    must be within recorded time; invalid/insufficient/poor fits raise ValueError.
+    Unequal frequencies make this phase difference time-dependent; it is not a
+    frequency-ratio-independent phase or proof of 1:2 resonance.
+    """
+    t, x, y = (np.asarray(v, dtype=float) for v in (t, x, y))
+    if (t.ndim != 1 or x.ndim != 1 or y.ndim != 1 or len(t) < 2 or
+            len(x) != len(t) or len(y) != len(t) or
+            not np.isfinite(t).all() or np.any(np.diff(t) <= 0)):
+        raise ValueError('时间和坐标长度必须一致，时间须有限且严格递增。')
+    if not np.isfinite([start, end, reference_time]).all() or not (t[0] <= start < end <= t[-1]) or not start <= reference_time <= end:
+        raise ValueError('拟合区间和参考时刻须位于已记录数据内。')
+    mask = (t >= start) & (t <= end)
+    tt, xx, yy = t[mask], x[mask], y[mask]
+    if len(tt) < 24 or np.max(np.abs(np.diff(tt) - np.median(np.diff(tt)))) > .1*np.median(np.diff(tt)):
+        raise ValueError('拟合区间采样不足或时间间隔不均匀。')
+    observed = np.isfinite(xx) & np.isfinite(yy)
+    fraction = float(observed.mean())
+    if observed.sum() < 24 or fraction < .8:
+        raise ValueError('拟合区间实测点不足或缺失超过20%。')
+    # Frequency estimation uses only one contiguous run after short-gap fill;
+    # fitting below never uses filled values.
+    fx_data, fy_data = fill_short_gaps_for_frequency(tt, xx), fill_short_gaps_for_frequency(tt, yy)
+    run = longest_valid_run(tt, fx_data, fy_data)
+    tr = tt[run]
+    fx = dominant_frequency(tr, fx_data[run])
+    fy = dominant_frequency(tr, fy_data[run])
+    if fx is None or fy is None or min(fx, fy) * (tr[-1] - tr[0] if len(tr) else 0) < 2:
+        raise ValueError('主频不明确或连续分析段不足两个周期。')
+
+    def fit(values, freq):
+        good = np.isfinite(values)
+        delta = tt[good] - reference_time
+        design = np.column_stack((np.ones(len(delta)), delta,
+                                  np.cos(2*np.pi*freq*delta), np.sin(2*np.pi*freq*delta)))
+        if np.linalg.matrix_rank(design) < 4:
+            raise ValueError('相位拟合矩阵退化。')
+        coeff, _, _, _ = np.linalg.lstsq(design, values[good], rcond=None)
+        amplitude = float(np.hypot(coeff[2], coeff[3]))
+        baseline = np.column_stack((np.ones(len(delta)), delta))
+        baseline_fit = baseline @ np.linalg.lstsq(baseline, values[good], rcond=None)[0]
+        variance = float(np.sum((values[good] - baseline_fit)**2))
+        residual = float(np.sum((values[good] - design @ coeff)**2))
+        if variance <= 1e-12 or amplitude < .35:
+            raise ValueError('振幅过小，无法可靠估计相位。')
+        quality = 1.0 - residual / variance
+        if not np.isfinite(quality) or quality < .5:
+            raise ValueError('单频拟合质量不足，不能可靠估计相位。')
+        return float(np.arctan2(-coeff[3], coeff[2])), float(quality)
+
+    px, qx = fit(xx, fx)
+    py, qy = fit(yy, fy)
+    return PhaseEstimate(float(start), float(end), float(reference_time), float(fx), float(fy),
+                         float(_wrap_pi(px)/np.pi), float(_wrap_pi(py)/np.pi),
+                         float(_wrap_pi(py-px)/np.pi), qx, qy, fraction)
+
+
+def choose_phase_window(t, x, y, fit_start, fit_end, duration, target_pi, tolerance_pi=.1):
+    """Select a sampled start matching y-minus-x phase predicted by one fit.
+
+    The fit is performed once over [fit_start, fit_end]; no fit/extrapolation is
+    performed outside that interval. Return the best sampled start satisfying
+    tolerance and full requested duration. End snaps to the nearest sample;
+    phase is evaluated at start, and error is circular modulo 2*pi. It is not a
+    guarantee of physical resonance, trajectory closure, or constant phase.
+    """
+    if not np.isfinite([duration, target_pi, tolerance_pi]).all() or duration <= 0 or not 0 < tolerance_pi <= 1:
+        raise ValueError('窗口长度须为正，相位须有限，容差须在 (0,1]π。')
+    estimate = estimate_phase(t, x, y, fit_start, fit_end, fit_start)
+    t = np.asarray(t, dtype=float)
+    eligible = np.flatnonzero((t >= fit_start) & (t <= fit_end-duration))
+    if not len(eligible):
+        raise ValueError('拟合区间内放不下指定长度的窗口。')
+    starts = t[eligible]
+    phase = estimate.phase_difference_pi*np.pi + 2*np.pi*(estimate.fy-estimate.fx)*(starts-fit_start)
+    errors = np.abs(_wrap_pi(phase-target_pi*np.pi))/np.pi
+    best = int(np.argmin(errors))
+    if errors[best] > tolerance_pi:
+        raise ValueError('拟合区间内未找到满足相位容差的采样起点。')
+    start = float(starts[best])
+    end_index = int(np.searchsorted(t, start + duration))
+    if end_index >= len(t) or t[end_index] > fit_end:
+        end_index -= 1
+    elif end_index > 0 and abs(t[end_index-1] - start-duration) < abs(t[end_index] - start-duration):
+        end_index -= 1
+    end = float(t[end_index])
+    if end <= start:
+        raise ValueError('窗口至少需要两个采样点。')
+    actual = estimate_phase(t, x, y, fit_start, fit_end, start)
+    return PhaseWindow(start, end, float(target_pi), actual.phase_difference_pi,
+                       float(abs(_wrap_pi((actual.phase_difference_pi-target_pi)*np.pi))/np.pi), actual)
 
 
 def moving_average_gaps(values, width=5):

@@ -22,3 +22,8 @@ validation/
 .env.*
 .mplconfig/
 deliverables/
+中期报告资料/
+非线性/
+*.pdf
+*.docx
+*.pptx

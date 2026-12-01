@@ -126,11 +126,19 @@ class TruthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             uniform_frame_plan(10, 1, 4)
 
+    def test_uniform_plan_aligns_with_trimmed_start_frame(self):
+        self.assertEqual(uniform_frame_plan(12, 5, 4, 3), [3, 7, 11])
+        self.assertEqual(uniform_frame_plan(12, 3, 4, 1), [1, 5, 9])
+        self.assertEqual(uniform_frame_plan(12, 2, 5, 11), [11])
+        for first in (-1, 12, True, 1.5):
+            with self.subTest(first=first), self.assertRaises(ValueError):
+                uniform_frame_plan(12, 3, 4, first)
+
     def test_plan_navigation_and_progress_do_not_fill_annotations(self):
         app = SimpleNamespace(cap=True, count=11, frame=0, annotations={}, sample_plan=[],
                               plan_label=Mock(), show=Mock())
         app.update_plan_label = lambda: App.update_plan_label(app)
-        with patch('tools.annotate_truth.simpledialog.askinteger', side_effect=[1, 3]):
+        with patch('tools.annotate_truth.simpledialog.askinteger', side_effect=[1, 0, 3]):
             App.make_plan(app)
         self.assertEqual(app.sample_plan, [0, 5, 10])
         self.assertEqual(app.annotations, {})
@@ -150,11 +158,11 @@ class TruthTests(unittest.TestCase):
         app = SimpleNamespace(cap=True, count=10, frame=0, annotations={2: {'status': 'missing'}},
                               sample_plan=[0, 9], plan_label=Mock(), show=Mock())
         app.update_plan_label = lambda: App.update_plan_label(app)
-        with patch('tools.annotate_truth.simpledialog.askinteger', side_effect=[4, 3]):
+        with patch('tools.annotate_truth.simpledialog.askinteger', side_effect=[4, 0, 3]):
             App.make_plan(app)
         self.assertEqual(app.sample_plan, [0, 4, 8])
         self.assertEqual(app.annotations, {2: {'status': 'missing'}})
-        for answers in ([None], [2, None]):
+        for answers in ([None], [2, None], [2, 0, None]):
             with patch('tools.annotate_truth.simpledialog.askinteger', side_effect=answers):
                 App.make_plan(app)
             self.assertEqual(app.sample_plan, [0, 4, 8])

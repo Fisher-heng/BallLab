@@ -33,11 +33,11 @@ class UiStatusTests(unittest.TestCase):
                               result_configs={path: TrackingConfig(seed=(10, 10))},
                               target_status=Mock())
         BallLab.update_target_status(app)
-        self.assertIn('已指定首帧点 (20, 30)', app.target_status.set.call_args.args[0])
+        self.assertIn('已指定起始帧点 (20, 30)', app.target_status.set.call_args.args[0])
         self.assertIn('当前结果仍为旧设置', app.target_status.set.call_args.args[0])
         app.configs[path] = TrackingConfig()
         BallLab.update_target_status(app)
-        self.assertIn('未手选首帧点', app.target_status.set.call_args.args[0])
+        self.assertIn('未手选起始帧点', app.target_status.set.call_args.args[0])
 
     def test_export_records_actual_strategy_not_current_controls(self):
         from balllab.analysis import WindowChoice
@@ -62,7 +62,7 @@ class UiStatusTests(unittest.TestCase):
 
     def test_unseeded_auto_does_not_require_confirmation(self):
         path = str(Path('v.mp4'))
-        app = SimpleNamespace(running=False, ai_busy=False, paths=[path], configs={path: TrackingConfig()},
+        app = SimpleNamespace(running=False, ai_busy=False, paths=[path], configs={path: TrackingConfig()}, seed_sources={},
                               step=Mock(get=lambda: '1'), size=Mock(get=lambda: '960'),
                               mode=Mock(get=lambda: '自动运动'), stop=Mock(), progress={}, status=Mock(), tree=Mock(), worker=Mock())
         with patch('balllab.app.threading.Thread') as thread, patch('balllab.app.messagebox.askyesno') as confirm:

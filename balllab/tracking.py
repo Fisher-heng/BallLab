@@ -26,6 +26,7 @@ class TrackingConfig:
     max_width: int = 960
     min_area: float = 8
     max_area_ratio: float = 0.03
+    start_seconds: float = 0.0  # original-video time; first sampled frame is at/after this
 
 
 @dataclass
@@ -71,7 +72,46 @@ def read_first_frame(path: str | os.PathLike[str]) -> np.ndarray:
         cap.release()
 
 
+def _start_frame(seconds: float, fps: float) -> int:
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float, np.number)) or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError('起始时间必须是非负有限秒数')
+    # Small tolerance avoids floating-point rounding of exact frame timestamps.
+    frame = seconds * fps
+    if not math.isfinite(frame) or frame > 2**53:
+        raise ValueError('起始时间超出可处理范围')
+    return max(0, math.ceil(frame - 1e-9))
+
+
+def _skip_frames(cap: cv2.VideoCapture, count: int, cancel=None) -> None:
+    # Sequential decoding works with long-GOP HEVC and does not assume precise seek.
+    for _ in range(count):
+        _check_cancel(cancel)
+        if not cap.grab():
+            raise ValueError('起始时间超过可读取的视频范围')
+
+
+def read_frame_at_seconds(path: str | os.PathLike[str], start_seconds: float = 0.0):
+    """Return (BGR frame, original-video time) for the first frame at/after time.
+
+    Uses the same FPS fallback and frame rounding as process_video. For variable
+    frame-rate inputs, frame index / reported FPS is only an approximation.
+    """
+    cap = _capture(path)
+    try:
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS))
+        fps = raw_fps if math.isfinite(raw_fps) and raw_fps > 0 else 30.0
+        index = _start_frame(start_seconds, fps)
+        _skip_frames(cap, index)
+        ok, frame = cap.read()
+        if not ok or frame is None or frame.size == 0:
+            raise ValueError('起始时间超过可读取的视频范围')
+        return frame, index / fps
+    finally:
+        cap.release()
+
+
 def _validate(config: TrackingConfig) -> None:
+    _start_frame(config.start_seconds, 30.0)
     if config.mode not in ("auto", "dark", "bright", "color"):
         raise ValueError("mode 必须是 auto、dark、bright 或 color")
     for name in ("sample_step", "max_width"):
@@ -205,14 +245,18 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
         progress(0.0, "打开视频")
     cap = _capture(path)
     try:
-        ok, first = cap.read()
-        if not ok or first is None or first.size == 0:
-            raise ValueError("视频没有可读取的画面")
-        height, width = first.shape[:2]
         raw_fps = float(cap.get(cv2.CAP_PROP_FPS))
         fps = raw_fps if math.isfinite(raw_fps) and raw_fps > 0 else 30.0
         raw_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         count = int(raw_count) if math.isfinite(raw_count) and raw_count > 0 else 0
+        start_index = _start_frame(config.start_seconds, fps)
+        if count and start_index >= count:
+            raise ValueError('起始时间超过视频末帧')
+        _skip_frames(cap, start_index, cancel)
+        ok, first = cap.read()
+        if not ok or first is None or first.size == 0:
+            raise ValueError('起始时间超过可读取的视频范围')
+        height, width = first.shape[:2]
         # Legacy API name max_width now caps the longest edge, including
         # portrait phone videos, rather than doing 3x unnecessary pixel work.
         scale = min(1.0, config.max_width / max(width, height))
@@ -262,7 +306,7 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
             # In color mode the GUI normally requires an explicit seed. If a
             # caller bypasses it and acquisition is ambiguous, remain missing/
             # generic rather than selecting an arbitrary background component.
-        background = _background(cap, first, count, size, cancel, progress, fps)
+        background = _background(cap, first, max(0, count - start_index), size, cancel, progress, fps)
     finally:
         cap.release()
 
@@ -279,12 +323,13 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
     max_area = config.max_area_ratio * size[0] * size[1]
     diagonal = math.hypot(*size)
     try:
-        index = 0
+        _skip_frames(cap, start_index, cancel)
+        index = start_index
         while True:
             _check_cancel(cancel)
             if not cap.grab():
                 break
-            if index % config.sample_step:
+            if (index - start_index) % config.sample_step:
                 index += 1
                 continue
             ok, frame = cap.retrieve()
@@ -399,7 +444,7 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
                 confidences.append(float(np.clip(best_score, 0, 1)))
                 misses = 0
             if progress:
-                fraction = 0.15 + 0.84 * min(1.0, (index + 1) / count) if count else 0.15
+                fraction = 0.15 + 0.84 * min(1.0, (index + 1 - start_index) / max(1, count - start_index)) if count else 0.15
                 progress(fraction, f"正在追踪第 {index + 1} 帧")
             index += 1
         _check_cancel(cancel)

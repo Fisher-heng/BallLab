@@ -22,8 +22,8 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.widgets import RangeSlider, RectangleSelector
 
-from .tracking import TrackingConfig, TrackResult, process_video, read_first_frame
-from .analysis import choose_window, transform
+from .tracking import TrackingConfig, TrackResult, process_video, read_first_frame, read_frame_at_seconds
+from .analysis import choose_window, transform, estimate_phase, choose_phase_window, rotate_coordinates
 from .vision_api import VisionSettings, locate_ball, endpoint
 from .vision_dialog import VisionConfigDialog
 
@@ -35,9 +35,9 @@ class SelectionDialog(tk.Toplevel):
         self.geometry(f'920x{min(720,self.winfo_screenheight()-100)}')
         self.result = None
         self.roi, self.seed = config.roi, config.seed
-        self.frame = read_first_frame(path)
+        self.frame, actual_start = read_frame_at_seconds(path, config.start_seconds)
         h, w = self.frame.shape[:2]
-        ttk.Label(self, text='单击首帧小球的彩色贴纸中心（避免白边、摆绳和手指），再按“应用”。\n可拖框包含球的全部运动范围，不要只框球体；无法判断时先不要猜。\n每个视频需分别选点。点击“清除”恢复全画面自动识别。').pack(padx=12, pady=10)
+        ttk.Label(self, text=f'当前分析起点帧：{actual_start:.3f} 秒。单击彩色贴纸中心，再按“应用”。\n可拖框包含球的全部运动范围，不要只框球体；无法判断时先不要猜。\n每个视频需分别选点。点击“清除”恢复全画面自动识别。').pack(padx=12, pady=10)
         fig = Figure(figsize=(9, 5), dpi=100)
         self.ax = fig.add_subplot(111)
         self.ax.imshow(cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB))
@@ -173,8 +173,8 @@ def tracking_strategy_text(result, config):
     strategy = getattr(result, 'tracking_strategy', 'unknown')
     labels = {
         'auto_hue': '自动定位彩贴并启用色相约束',
-        'seeded_hue': '手动首帧点启用色相约束',
-        'seeded_template': '手动首帧点使用外观模板，未启用色相约束',
+        'seeded_hue': '手动起始帧点启用色相约束',
+        'seeded_template': '手动起始帧点使用外观模板，未启用色相约束',
         'generic': '通用前景跟踪，未启用色相约束',
         'unknown': '旧结果：未记录实际策略',
     }
@@ -189,7 +189,7 @@ def tracking_strategy_text(result, config):
 class BallLab(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('小球轨迹实验室 · BallLab 1.1 · AI 标点')
+        self.title('小球轨迹实验室 · BallLab · 相位与坐标轴')
         self.geometry(f'{min(1380,self.winfo_screenwidth()-60)}x{min(920,self.winfo_screenheight()-100)}')
         self.minsize(1100, 640)
         self.configure(bg='#f3f5f9')
@@ -203,11 +203,18 @@ class BallLab(tk.Tk):
         self.result_configs = {}
         self.windows = {}
         self.choices = {}
+        self.rotations = {}
         self.current = None
         self.events = queue.Queue()
         self.stop = threading.Event()
         self.running = False
         self.ai_busy = False
+        # Request status, pending selection provenance, and result provenance are
+        # separate: a later edit or failed analysis must not rewrite old results.
+        self.ai_states = {}
+        self.seed_sources = {}
+        self.analysis_seed_sources = {}
+        self.result_seed_sources = {}
         self.vision_settings = VisionSettings()
         self.redraw_id = None
         self.mode = tk.StringVar(value='自动运动')
@@ -215,10 +222,16 @@ class BallLab(tk.Tk):
         self.size = tk.StringVar(value='960')
         self.scale = tk.StringVar(value='1')
         self.unit = tk.StringVar(value='px')
-        self.status = tk.StringVar(value='添加视频 → 开始自动分析 → 视频核对；定位失败时逐个指定首帧彩色贴纸中心。')
+        self.status = tk.StringVar(value='添加视频 → 开始自动分析 → 视频核对；定位失败时逐个指定起始帧彩色贴纸中心。')
         self.target_status = tk.StringVar(value='尚未选中视频；请逐段核对自动定位结果。')
+        self.ai_status = tk.StringVar(value='AI 起始帧：未调用；后续跟踪在本地执行。')
         self.detail = tk.StringVar(value='尚未分析视频')
         self.start_text, self.end_text = tk.StringVar(), tk.StringVar()
+        self.trim_text = tk.StringVar(value='0')
+        self.phase_target_text = tk.StringVar(value='0')
+        self.phase_duration_text = tk.StringVar(value='5')
+        self.rotation_text = tk.StringVar(value='0')
+        self.phase_info = tk.StringVar(value='相位：未计算；基于原始测量的单频模型。')
         self.flags = {k: tk.BooleanVar(value=v) for k, v in {
             'components': False, 'normalize': False, 'smooth': False,
             'color': False, 'center': True, 'equal': True}.items()}
@@ -269,6 +282,7 @@ class BallLab(tk.Tk):
         ai_bar.pack(fill='x',pady=(8,0))
         ttk.Button(ai_bar,text='AI 接口设置',command=self.configure_vision).pack(side='left')
         ttk.Button(ai_bar,text='AI 标点 / 测试连接',command=self.ai_locate).pack(side='left',padx=5)
+        ttk.Label(left, textvariable=self.ai_status, wraplength=330, justify='left', foreground='#334155').pack(fill='x', pady=(3, 0))
         settings = ttk.LabelFrame(left, text='跟踪设置（下次分析生效）', padding=10)
         settings.pack(fill='x', pady=12)
         ttk.Label(settings, text='目标类型').grid(row=0, column=0, sticky='w')
@@ -277,7 +291,11 @@ class BallLab(tk.Tk):
         ttk.Spinbox(settings, from_=1, to=30, textvariable=self.step, width=15).grid(row=1, column=1, pady=4)
         ttk.Label(settings, text='处理最长边').grid(row=2, column=0, sticky='w')
         ttk.Combobox(settings, textvariable=self.size, values=['640','960','1280','1920'], width=15).grid(row=2, column=1, pady=4)
-        ttk.Label(settings, text='默认自动尝试彩色贴纸；失败时手动点选贴纸中心。\n自动定位与颜色约束并不保证跟对，须视频核对。\n每段独立选点；采样间隔过大可能漏跟或混叠。', foreground='#64748b', wraplength=310, justify='left').grid(row=3, column=0, columnspan=2, pady=7, sticky='w')
+        ttk.Label(settings, text='去头起始秒数').grid(row=3, column=0, sticky='w')
+        trim_row = ttk.Frame(settings); trim_row.grid(row=3, column=1, sticky='w')
+        ttk.Entry(trim_row, textvariable=self.trim_text, width=8).pack(side='left')
+        ttk.Button(trim_row, text='应用到选中视频', command=self.apply_trim).pack(side='left', padx=3)
+        ttk.Label(settings, text='先设置去头，再在起点帧选点；各视频独立设置。\n默认尝试自动定位彩贴，结果须视频核对。\n采样间隔过大可能漏跟或混叠。', foreground='#64748b', wraplength=310, justify='left').grid(row=4, column=0, columnspan=2, pady=7, sticky='w')
         runbar = ttk.Frame(left)
         runbar.pack(fill='x', before=settings, pady=(8,0))
         ttk.Button(runbar, text='开始 / 重新分析全部', command=self.start).pack(side='left')
@@ -319,8 +337,19 @@ class BallLab(tk.Tk):
         ttk.Button(bottom, text='应用时间', command=self.apply_times).pack(side='left')
         ttk.Button(bottom, text='自动配平', command=self.auto_window).pack(side='left', padx=5)
         ttk.Button(bottom, text='全时段', command=self.full_window).pack(side='left')
+        phase_bar = ttk.Frame(right); phase_bar.grid(row=5,column=0,sticky='ew')
+        ttk.Label(phase_bar, text='轴逆时针角度°').pack(side='left')
+        ttk.Entry(phase_bar, textvariable=self.rotation_text, width=6).pack(side='left')
+        ttk.Button(phase_bar, text='应用旋转', command=self.apply_rotation).pack(side='left', padx=3)
+        ttk.Button(phase_bar, text='计算相位', command=self.show_phase).pack(side='left', padx=3)
+        ttk.Label(phase_bar, text='目标差/π').pack(side='left')
+        ttk.Entry(phase_bar, textvariable=self.phase_target_text, width=6).pack(side='left')
+        ttk.Label(phase_bar, text='窗口秒').pack(side='left')
+        ttk.Entry(phase_bar, textvariable=self.phase_duration_text, width=6).pack(side='left')
+        ttk.Button(phase_bar, text='按相位选窗', command=self.select_phase_window).pack(side='left', padx=3)
+        ttk.Label(right, textvariable=self.phase_info, wraplength=850, foreground='#475569').grid(row=6,column=0,sticky='ew')
         detail_label = ttk.Label(right, textvariable=self.detail, wraplength=650, foreground='#475569')
-        detail_label.grid(row=5,column=0,sticky='ew',pady=5)
+        detail_label.grid(row=7,column=0,sticky='ew',pady=5)
         right.bind('<Configure>',lambda e:detail_label.configure(wraplength=max(300,e.width-24)))
         ttk.Label(self, textvariable=self.status, padding=10, relief='sunken', anchor='w').pack(side='bottom',fill='x',pady=(8,0),before=body)
         self.empty_plot()
@@ -365,14 +394,27 @@ class BallLab(tk.Tk):
             return
         cfg = self.configs[path]
         if cfg.seed is None:
-            seed = '未手选首帧点（自动定位待确认）'
+            seed = '未手选起始帧点（自动定位待确认）'
         else:
-            seed = f'已指定首帧点 ({cfg.seed[0]:.0f}, {cfg.seed[1]:.0f})'
+            seed = f'已指定起始帧点 ({cfg.seed[0]:.0f}, {cfg.seed[1]:.0f})'
         region = '已限定运动范围' if cfg.roi else '全画面'
         pending = ''
-        if path in self.result_configs and (cfg.seed != self.result_configs[path].seed or cfg.roi != self.result_configs[path].roi):
-            pending = '；选点或区域已变，当前结果仍为旧设置，需重新分析'
+        if path in self.result_configs and (cfg.seed != self.result_configs[path].seed or cfg.roi != self.result_configs[path].roi or cfg.start_seconds != self.result_configs[path].start_seconds):
+            pending = '；选点、区域或去头已变，当前结果仍为旧设置，需重新分析'
         self.target_status.set(f'{Path(path).name}：{seed}；{region}{pending}')
+
+    def update_ai_status(self):
+        path = self.selected_path()
+        state = self.ai_states.get(path, '未调用') if path else '未调用'
+        source = self.seed_sources.get(path, '自动') if path else '自动'
+        self.ai_status.set(f'AI 起始帧：{state}；下次选点来源：{source}。后续逐帧跟踪在本地执行。')
+
+    def set_ai_state(self, path, state):
+        # Do not recreate state for a video removed while its request was running.
+        if path in self.configs:
+            self.ai_states[path] = state
+            if self.selected_path() == path:
+                self.update_ai_status()
 
     def remove(self):
         if self.running:
@@ -380,7 +422,8 @@ class BallLab(tk.Tk):
         removed = {self.paths[int(i)] for i in self.tree.selection()}
         keep = [p for p in self.paths if p not in removed]
         for p in removed:
-            for d in (self.configs, self.results, self.result_configs, self.windows, self.choices):
+            for d in (self.configs, self.results, self.result_configs, self.windows, self.choices, self.rotations,
+                      self.ai_states, self.seed_sources, self.analysis_seed_sources, self.result_seed_sources):
                 d.pop(p, None)
         self.tree.delete(*self.tree.get_children())
         self.paths = keep
@@ -389,6 +432,7 @@ class BallLab(tk.Tk):
         self.current = None
         self.empty_plot()
         self.update_target_status()
+        self.update_ai_status()
 
     def configure_vision(self):
         dialog = VisionConfigDialog(self,self.vision_settings)
@@ -413,17 +457,23 @@ class BallLab(tk.Tk):
                 return
         from urllib.parse import urlsplit
         host = urlsplit(url).hostname
-        if not messagebox.askyesno('确认发送视频首帧',f'将把 {Path(path).name} 的1张首帧（不含音频）发送到：\n{host}\n模型：{self.vision_settings.model}\n\n可能产生费用；第三方会收到画面内容。继续？'):
+        start_seconds = self.configs[path].start_seconds
+        if not messagebox.askyesno('确认发送视频起始帧',f'将把 {Path(path).name} 去头后、从 {start_seconds:g} 秒起的首个分析帧（1张图，不含音频）发送到：\n{host}\n模型：{self.vision_settings.model}\n\n可能产生费用；第三方会收到画面内容。继续？'):
+            self.set_ai_state(path, '已取消上传（未发送）')
             return
+        self.set_ai_state(path, '上传分析起始帧中')
         self.ai_busy = True
-        self.status.set('AI 正在定位首帧小球；不会自动重试或上传整段视频。')
+        self.status.set('AI 正在定位分析起始帧小球；不会自动重试或上传整段视频。')
         settings = self.vision_settings
         def work():
             try:
-                point = locate_ball(read_first_frame(path),settings)
+                frame, _ = read_frame_at_seconds(path, start_seconds)
+                point = locate_ball(frame,settings)
                 self.events.put(('ai_result',path,point))
-            except Exception as exc:
-                self.events.put(('ai_error',str(exc)))
+            except Exception:
+                # Provider or networking exceptions may contain credentials or
+                # response bodies. Never forward raw exception text to the UI.
+                self.events.put(('ai_error', path))
         threading.Thread(target=work,daemon=True).start()
 
     def accept_ai_point(self,path,point):
@@ -437,15 +487,48 @@ class BallLab(tk.Tk):
             if not (x<=point.center[0]<=x+w and y<=point.center[1]<=y+h):
                 roi = None
         candidate = replace(cfg,seed=point.center,roi=roi)
+        self.set_ai_state(path, '已返回，等待人工确认')
         dialog = SelectionDialog(self,path,candidate,ai_point=point)
         self.wait_window(dialog)
         if dialog.result is not None:
             roi,seed = dialog.result
             self.configs[path] = replace(cfg,roi=roi,seed=seed)
+            if seed is None:
+                self.seed_sources[path] = '自动'
+                self.set_ai_state(path, '已清除选点')
+            else:
+                self.seed_sources[path] = 'AI 起始帧（人工确认或修正）'
+                self.set_ai_state(path, '已应用于下次分析')
             self.update_target_status()
-            self.status.set('AI 球心经确认已应用于下次分析。请框住整个运动范围，并在分析后使用视频核对。')
+            self.status.set('选点已应用于下次分析；后续追踪在本地执行，请视频核对。')
         else:
+            self.set_ai_state(path, '已取消确认（原选点保留）')
             self.status.set('已取消 AI 标点；原配置未改动。')
+
+    def apply_trim(self):
+        if self.running or self.ai_busy:
+            return messagebox.showinfo('请稍候', '请等待分析或 AI 请求结束。')
+        path = self.selected_path()
+        if not path:
+            return messagebox.showinfo('选择视频', '请先选中需要去头的视频。')
+        try:
+            seconds = float(self.trim_text.get())
+            if not np.isfinite(seconds) or seconds < 0:
+                raise ValueError('去头秒数必须是非负有限数。')
+            _, actual = read_frame_at_seconds(path, seconds)
+        except (ValueError, OSError) as exc:
+            return messagebox.showerror('去头设置无效', str(exc))
+        cfg = self.configs[path]
+        changed = seconds != cfg.start_seconds
+        if changed:
+            self.configs[path] = replace(cfg, start_seconds=seconds, seed=None)
+            self.seed_sources[path] = '自动'
+            self.set_ai_state(path, '起点已变（旧选点已清除）')
+        self.trim_text.set(f'{seconds:g}')
+        self.update_target_status()
+        self.update_ai_status()
+        note = '旧球心已清除，需重新分析。' if changed else '设置未变化。'
+        self.status.set(f'去头已设置：请求 {seconds:g} 秒，实际起点帧 {actual:.4f} 秒；{note}')
 
     def preview_track(self):
         if not self.current:
@@ -456,8 +539,8 @@ class BallLab(tk.Tk):
             messagebox.showerror('无法核对视频', str(exc))
 
     def select_roi(self):
-        if self.running:
-            return messagebox.showinfo('正在分析', '请先停止分析，再修改目标。')
+        if self.running or self.ai_busy:
+            return messagebox.showinfo('请稍候', '请先完成分析或 AI 标点，再修改目标。')
         path = self.selected_path()
         if not path:
             return messagebox.showinfo('选择视频', '请先添加并选中一个视频。')
@@ -467,6 +550,8 @@ class BallLab(tk.Tk):
             if dialog.result is not None:
                 roi, seed = dialog.result
                 self.configs[path] = replace(self.configs[path], roi=roi, seed=seed)
+                self.seed_sources[path] = '手动选点' if seed is not None else '自动'
+                self.update_ai_status()
                 self.update_target_status()
                 self.status.set(f'{Path(path).name}：区域 {roi or "全画面"}，球心 {seed or "自动"}；重新分析后生效。')
         except Exception as exc:
@@ -475,6 +560,11 @@ class BallLab(tk.Tk):
     def select_video(self, _event=None):
         path = self.selected_path()
         self.update_target_status()
+        self.update_ai_status()
+        if path:
+            self.trim_text.set(f'{self.configs[path].start_seconds:g}')
+            self.rotation_text.set(f'{self.rotations.get(path, 0.):g}')
+            self.phase_info.set('相位：未计算；点击“计算相位”，使用当前窗口拟合。')
         if path in self.results:
             self.current = path
             self.install_slider()
@@ -501,6 +591,8 @@ class BallLab(tk.Tk):
             return messagebox.showwarning('请指定颜色目标', '彩色模式需要先为每个视频单击小球中心。')
         configs = {p: replace(self.configs[p], mode=mode, sample_step=step, max_width=size) for p in self.paths}
         self.configs.update(configs)
+        # Snapshot provenance for this run; later edits cannot rewrite results.
+        self.analysis_seed_sources = {p: self.seed_sources.get(p, '手动选点' if configs[p].seed is not None else '自动') for p in self.paths}
         self.running = True
         self.stop.clear()
         self.progress['value'] = 0
@@ -521,7 +613,7 @@ class BallLab(tk.Tk):
                     result = process_video(p, configs[p], progress=progress, cancel=self.stop.is_set)
                     valid = np.isfinite(result.x) & np.isfinite(result.y)
                     if valid.sum() < 12:
-                        raise ValueError('有效跟踪少于 12 帧。请逐个选中视频，在“框选区域 / 小球”单击首帧彩色贴纸中心并应用，再重新分析；检查运动范围和处理分辨率。')
+                        raise ValueError('有效跟踪少于 12 帧。请逐个选中视频，在“框选区域 / 小球”单击起始帧彩色贴纸中心并应用，再重新分析；检查运动范围和处理分辨率。')
                     choice = choose_window(result.time, result.x, result.y)
                     self.events.put(('result', i, p, result, choice, configs[p]))
                 except InterruptedError:
@@ -538,15 +630,18 @@ class BallLab(tk.Tk):
                 event = self.events.get_nowait()
                 kind = event[0]
                 if kind == 'ai_result':
-                    self.ai_busy = False
                     try:
                         self.accept_ai_point(event[1],event[2])
-                    except Exception as exc:
-                        messagebox.showerror('AI 结果预览失败',str(exc))
+                    except Exception:
+                        self.set_ai_state(event[1], '预览失败')
+                        messagebox.showerror('AI 结果预览失败', '无法显示结果；原设置未更改。')
+                    finally:
+                        self.ai_busy = False
                 elif kind == 'ai_error':
                     self.ai_busy = False
+                    self.set_ai_state(event[1], '请求失败（原选点保留）')
                     self.status.set('AI 标点失败，原设置未更改。')
-                    messagebox.showerror('AI 标点失败',event[1])
+                    messagebox.showerror('AI 标点失败', '请求未成功，请检查服务配置、模型和网络。为保护凭据，不显示服务错误正文。')
                 elif kind == 'progress':
                     self.progress['value'] = event[1]
                     self.status.set(event[2])
@@ -554,8 +649,12 @@ class BallLab(tk.Tk):
                     self.tree.set(str(event[1]), 'state', event[2])
                 elif kind == 'result':
                     _, i, p, result, choice, used_config = event
+                    if self.rotations.get(p, 0.):
+                        rx, ry = rotate_coordinates(result.x, -result.y, self.rotations[p])
+                        choice = choose_window(result.time, rx, ry)
                     self.results[p], self.choices[p] = result, choice
                     self.result_configs[p] = replace(used_config)
+                    self.result_seed_sources[p] = self.analysis_seed_sources.get(p, '未知')
                     self.windows[p] = (choice.start, choice.end)
                     rate = np.mean(np.isfinite(result.x) & np.isfinite(result.y))
                     strategy = getattr(result, 'tracking_strategy', 'unknown')
@@ -612,7 +711,10 @@ class BallLab(tk.Tk):
                 self.slider.set_val(snapped)
             finally:
                 self._snapping_slider = False
+            previous = self.windows[self.current]
             self.windows[self.current] = snapped
+            if previous != snapped and hasattr(self, 'phase_info'):
+                self.phase_info.set('时间窗口已改变；相位需重新计算。')
             self.start_text.set(f'{snapped[0]:.4f}')
             self.end_text.set(f'{snapped[1]:.4f}')
             if self.redraw_id:
@@ -644,6 +746,48 @@ class BallLab(tk.Tk):
             t = self.results[self.current].time
             self.slider.set_val((float(t[0]), float(t[-1])))
 
+    def apply_rotation(self):
+        if not self.current:
+            return messagebox.showinfo('暂无结果', '请先完成并选中一个视频。')
+        try:
+            angle = float(self.rotation_text.get())
+            r = self.results[self.current]
+            x, y = rotate_coordinates(r.x, -r.y, angle)
+            choice = choose_window(r.time, x, y)
+        except (ValueError, TypeError) as exc:
+            return messagebox.showerror('旋转设置无效', str(exc))
+        self.rotations[self.current] = angle
+        self.choices[self.current] = choice
+        self.phase_info.set('坐标轴已旋转；相位需重新计算。原始 CSV 不受影响。')
+        self.redraw()
+
+    def show_phase(self):
+        if not self.current:
+            return messagebox.showinfo('暂无结果', '请先完成并选中一个视频。')
+        r = self.results[self.current]
+        start, end = self.windows[self.current]
+        try:
+            x, y = rotate_coordinates(r.x, -r.y, self.rotations.get(self.current, 0.))
+            phase = estimate_phase(r.time, x, y, start, end, start)
+        except ValueError as exc:
+            self.phase_info.set(f'相位未计算：{exc}')
+            return
+        self.phase_info.set(f'窗口起点 {phase.reference_time:.3f}s：φy−φx = {phase.phase_difference_pi:.3f}π；拟合 f=({phase.fx:.4f}, {phase.fy:.4f}) Hz，R²=({phase.r2_x:.2f}, {phase.r2_y:.2f})。不同频率时相位差随时间变化。')
+
+    def select_phase_window(self):
+        if not self.current:
+            return messagebox.showinfo('暂无结果', '请先完成并选中一个视频。')
+        r = self.results[self.current]
+        try:
+            target = float(self.phase_target_text.get())
+            duration = float(self.phase_duration_text.get())
+            x, y = rotate_coordinates(r.x, -r.y, self.rotations.get(self.current, 0.))
+            choice = choose_phase_window(r.time, x, y, float(r.time[0]), float(r.time[-1]), duration, target)
+        except (ValueError, TypeError) as exc:
+            return messagebox.showwarning('无法按相位选窗', str(exc))
+        self.slider.set_val((choice.start, choice.end))
+        self.phase_info.set(f'拟合整个分析段，起点 {choice.start:.3f}s：目标 {choice.target_pi:g}π，估计 {choice.achieved_pi:.3f}π，误差 {choice.error_pi:.3f}π（容差 0.1π）。不同频率时相位随时间变化，不保证闭合。')
+
     def plot_settings(self):
         scale = float(self.scale.get())
         if not np.isfinite(scale) or scale <= 0:
@@ -654,7 +798,9 @@ class BallLab(tk.Tk):
         flags, scale, unit = settings or self.plot_settings()
         result = self.results[path]
         start, end = self.windows[path]
-        tt, x, y = transform(result.time, result.x, result.y, start, end,
+        angle = getattr(self, 'rotations', {}).get(path, 0.)
+        rotated_x, rotated_y = rotate_coordinates(result.x, -result.y, angle)
+        tt, x, y = transform(result.time, rotated_x, -rotated_y, start, end,
                               normalize=flags['normalize'], center=flags['center'],
                               smooth=flags['smooth'], pixels_per_unit=scale)
         fig.clear()
@@ -730,10 +876,12 @@ class BallLab(tk.Tk):
             seed_text = '未指定' if cfg.seed is None else f'({cfg.seed[0]:.0f}, {cfg.seed[1]:.0f})'
             timing_warning = '⚠ 帧率缺失，暂按30Hz预览：时间与频率不可靠！请先转为已知恒定帧率。 ' if r.fps_inferred else ''
             freq = lambda f: f'{f:.4f} Hz' if f is not None else '不明确'
+            source = getattr(self, 'result_seed_sources', {}).get(self.current, '未知')
+            angle = getattr(self, 'rotations', {}).get(self.current, 0.)
             self.detail.set(timing_warning + f'全段有坐标 {rate:.1%}（不是准确率）；当前窗口缺失 {int((~selected).sum())}/{len(selected)} 采样点、{gaps} 处缺口。'
-                f'\n结果实际设置：{cfg.mode}，每 {cfg.sample_step} 帧，最长边 {cfg.max_width}，首帧点 {seed_text}。'
+                f'\n结果实际设置：{cfg.mode}，每 {cfg.sample_step} 帧，最长边 {cfg.max_width}，去头 {cfg.start_seconds:g}s，起点 {seed_text}（{source}）；坐标轴旋转 {angle:g}°。'
                 f'\n实际策略：{tracking_strategy_text(r, cfg)}'
-                f'\nfx={freq(c.fx)}，fy={freq(c.fy)} | {c.note}'
+                f'\n分析段主频 fx={freq(c.fx)}，fy={freq(c.fy)}；以下为自动建议而非当前手动窗口：{c.note}'
                 '\n断线表示缺失而非修饰；可点“全时段”查看，逐段用视频核对。')
         except (ValueError, TypeError) as exc:
             self.status.set(f'绘图设置无效：{exc}')
@@ -761,6 +909,8 @@ class BallLab(tk.Tk):
                         tracking_strategy=getattr(r, 'tracking_strategy', 'unknown'),
                         color_gate_enabled=getattr(r, 'color_gate_enabled', None),
                         auto_acquired=getattr(r, 'auto_acquired', None),
+                        seed_source=getattr(self, 'result_seed_sources', {}).get(path, '未知'),
+                        axes_rotation_degrees=getattr(self, 'rotations', {}).get(path, 0.),
                         plot=flags, pixels_per_unit=scale, unit=unit,
                         notes='原始 y 向下；绘图 y 向上。居中与振幅均按所选窗口的2%/98%分位估计。NaN为跟踪缺失，不补线。采样间隔>1可能混叠。')
         (folder/'parameters.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding='utf-8')

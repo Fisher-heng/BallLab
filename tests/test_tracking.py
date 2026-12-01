@@ -295,6 +295,47 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual((result.width,result.height),(120,160))
         self.assert_tracks(result,target,missing,tolerance=3.)
 
+    def test_start_seconds_preview_and_sample_alignment(self):
+        path, expected, _ = self.video(mode='color', loss=False)
+        # 0.201 s at 25 fps starts on frame 6, not frame 5. N=4 is
+        # relative to that selected frame rather than frame zero.
+        frame, actual = tracking.read_frame_at_seconds(path, .201)
+        self.assertEqual(actual, 6 / 25)
+        x, y = expected[6].astype(int)
+        self.assertGreater(int(frame[y, x, 2]), int(frame[y, x, 0]) + 100)
+        result = process_video(path, TrackingConfig(mode='color', seed=tuple(expected[6]),
+                                                   start_seconds=.201, sample_step=4))
+        np.testing.assert_allclose(result.time, np.arange(6, 90, 4) / 25)
+        self.assertTrue(np.isfinite(result.x[0]))
+        self.assertLess(np.hypot(result.x[0]-expected[6, 0], result.y[0]-expected[6, 1]), 3)
+
+    def test_start_seconds_invalid_or_beyond_end(self):
+        path, _, _ = self.video(frames=12, loss=False)
+        for value in (-1, float('nan'), float('inf'), 1e308, True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                process_video(path, TrackingConfig(start_seconds=value))
+        for operation in (lambda: process_video(path, TrackingConfig(start_seconds=12/25)),
+                          lambda: tracking.read_frame_at_seconds(path, 12/25)):
+            with self.assertRaisesRegex(ValueError, '起始时间'):
+                operation()
+
+    def test_cancel_during_initial_skip_releases_capture(self):
+        path, _, _ = self.video()
+        original = cv2.VideoCapture
+        captures = []
+        checks = 0
+        def opened(*args, **kwargs):
+            cap = original(*args, **kwargs); captures.append(cap); return cap
+        def cancel():
+            nonlocal checks
+            checks += 1
+            return checks > 4
+        with patch.object(tracking.cv2, 'VideoCapture', side_effect=opened):
+            with self.assertRaises(InterruptedError):
+                process_video(path, TrackingConfig(start_seconds=1), cancel=cancel)
+        self.assertTrue(captures)
+        self.assertTrue(all(not cap.isOpened() for cap in captures))
+
     def test_immediate_cancellation(self):
         with self.assertRaises(InterruptedError):
             process_video(self.root / "nonexistent.avi", TrackingConfig(), cancel=lambda: True)
@@ -341,6 +382,8 @@ class TrackingTests(unittest.TestCase):
                 return True
             def read(self):
                 return False, None
+            def get(self, key):
+                return 0
             def release(self):
                 self.released = True
         for operation in (read_first_frame, lambda p: process_video(p, TrackingConfig())):

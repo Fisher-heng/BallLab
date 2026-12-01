@@ -141,21 +141,21 @@ def display_to_original(x, y, width, height, display_width, display_height):
     return x * width / display_width, y * height / display_height
 
 
-def uniform_frame_plan(frame_count, requested, sample_step=1):
-    """Uniformly select source frames 0,N,2N,...; include their endpoints."""
+def uniform_frame_plan(frame_count, requested, sample_step=1, first_frame=0):
+    """均匀选择实际采样帧 first_frame, first_frame+N, ...，包含首末。"""
     if (isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count < 1 or
             isinstance(requested, bool) or not isinstance(requested, int) or requested < 1 or
-            isinstance(sample_step, bool) or not isinstance(sample_step, int) or sample_step < 1):
-        raise ValueError('帧数、抽样数量和每 N 帧必须为正整数')
-    eligible_count = (frame_count - 1) // sample_step + 1
+            isinstance(sample_step, bool) or not isinstance(sample_step, int) or sample_step < 1 or
+            isinstance(first_frame, bool) or not isinstance(first_frame, int) or not 0 <= first_frame < frame_count):
+        raise ValueError('帧数、抽样数量、每 N 帧或首个采样帧无效')
+    eligible_count = (frame_count - 1 - first_frame) // sample_step + 1
     n = min(eligible_count, requested)
     if n == 1:
         if eligible_count != 1:
             raise ValueError('有多个已分析帧时至少选择 2 帧以包含首尾')
-        return [0]
-    # Integer nearest rounding with ties upward, independent of floating-point precision.
+        return [first_frame]
     denominator = n - 1
-    return [sample_step * ((2 * i * (eligible_count - 1) + denominator) // (2 * denominator))
+    return [first_frame + sample_step * ((2 * i * (eligible_count - 1) + denominator) // (2 * denominator))
             for i in range(n)]
 
 
@@ -235,18 +235,22 @@ class App:
         if not self.cap:
             messagebox.showerror('先打开视频', '请先打开视频。'); return
         step = simpledialog.askinteger('对齐分析采样',
-            '输入原始 CSV 分析时的每 N 帧（默认 1）。计划仅选择 0、N、2N…；'
-            '末项为最后已分析帧，不一定是视频尾帧。', minvalue=1, initialvalue=1)
+            '输入原始 CSV 分析时的每 N 帧（默认 1）。', minvalue=1, initialvalue=1)
         if step is None:
             return
-        eligible = (self.count - 1) // step + 1
+        first = simpledialog.askinteger('首个采样帧',
+            '输入去头后的首个采样帧号（零起始）。可用原始 CSV 第一行 time_s × 视频 FPS 四舍五入；未去头填 0。',
+            minvalue=0, maxvalue=self.count-1, initialvalue=0)
+        if first is None:
+            return
+        eligible = (self.count - 1 - first) // step + 1
         requested = simpledialog.askinteger('均匀抽样',
             f'输入抽样帧数（包含首末已分析帧；超过 {eligible} 将使用全部已分析帧）：',
             minvalue=1, initialvalue=min(20, eligible))
         if requested is None:
             return
         try:
-            self.sample_plan = uniform_frame_plan(self.count, requested, step)
+            self.sample_plan = uniform_frame_plan(self.count, requested, step, first)
         except ValueError as exc:
             messagebox.showerror('抽样数量无效', str(exc)); return
         self.update_plan_label()
