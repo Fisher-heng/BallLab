@@ -7,7 +7,7 @@ massive junction and a massive ball. No video or user data is read by this modul
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 from typing import Iterable, Sequence
 
@@ -436,5 +436,6 @@ __all__ = [
     "simulate_scene",
     "simulate_y_pendulum",
 ]
+
 
 
