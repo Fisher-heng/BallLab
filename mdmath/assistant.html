@@ -1,0 +1,19 @@
+<aside id="ai-panel" aria-label="AI 助手" hidden>
+  <div class="ai-toolbar"><strong>AI 助手</strong><button id="ai-new">新对话</button><button id="ai-close" aria-label="关闭 AI 助手">关闭</button></div>
+  <details id="ai-settings"><summary>接口设置 <small id="ai-model"></small></summary>
+    <form id="ai-form">
+      <label>服务地址<input id="ai-base" required type="url" placeholder="https://…/v1"></label>
+      <label>模型名称<input id="ai-model-input" required placeholder="填写服务商提供的模型 ID"></label>
+      <label>API Key<input id="ai-key" type="password" autocomplete="off"></label>
+      <div class="ai-actions"><button type="submit">保存设置</button><button id="ai-forget" type="button">清除已存 Key</button></div>
+    </form>
+  </details>
+  <div id="ai-status" role="status"></div>
+  <div id="ai-log" aria-label="对话记录"></div>
+  <div id="ai-composer">
+    <div class="ai-actions"><button id="ai-explain">解释选区</button><button id="ai-polish">润色选区</button><button id="ai-check">纠错全文</button></div>
+    <div id="ai-context" hidden><span></span><button id="ai-clear" aria-label="取消引用选区">×</button></div>
+    <label class="ai-question">提问<textarea id="ai-input" rows="3" placeholder="输入问题，可继续追问"></textarea></label>
+    <div class="ai-actions"><small>Ctrl + Enter 发送</small><button id="ai-stop" hidden>停止</button><button id="ai-send">发送</button></div>
+  </div>
+</aside>

@@ -1,0 +1,24 @@
+#ai-panel[hidden], #ai-panel [hidden] { display:none }
+#ai-panel { position:fixed; inset:0 0 0 auto; width:min(420px,100%); z-index:50; background:white; border-left:1px solid #cbd5df; box-shadow:-4px 0 20px #17283b12; display:flex; flex-direction:column; padding:16px; gap:10px; font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif; overflow:auto }
+.ai-toolbar,.ai-actions,#ai-context { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.ai-toolbar strong,.ai-actions small,#ai-context span { margin-right:auto }
+#ai-panel button,#ai-btn { cursor:pointer; font:inherit; border:1px solid #c5ced6; border-radius:5px; background:white; padding:4px 10px }
+#ai-panel button:disabled { opacity:.55; cursor:default }
+#ai-panel #ai-send { background:#195f88; color:white; border-color:#195f88 }
+#ai-settings { border-block:1px solid #dce1e6; padding:7px 0 }
+#ai-settings summary { cursor:pointer }
+#ai-model,#ai-status,.ai-actions small { color:#546575 }
+#ai-panel label { display:block; margin:7px 0; font-weight:550 }
+#ai-panel input,#ai-panel textarea { display:block; font:inherit; width:100%; padding:7px; border:1px solid #b9c4cc; border-radius:5px }
+#ai-panel textarea { resize:vertical; max-height:28vh }
+#ai-log { flex:1; overflow:auto; min-height:65px; overflow-wrap:anywhere }
+#ai-log section { padding:9px 0; border-bottom:1px solid #e7ecf0 }
+#ai-log section > strong { display:block; color:#426378; font-size:12px; margin-bottom:4px }
+#ai-log .plain { white-space:pre-wrap }
+#ai-log p { margin:5px 0 }
+#ai-log pre, .katex-display { overflow-x:auto; overflow-y:hidden }
+#ai-context { margin-top:6px; background:#eff5f8; padding:4px 6px; border-radius:4px }
+#ai-context span { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#ai-composer { border-top:1px solid #dce1e6; padding-top:8px }
+@media(min-width:1100px) { body.ai-open { margin-right:420px } }
+@media(max-width:600px) { #content { margin:12px 0; padding:16px } header { flex-wrap:wrap; gap:6px } }

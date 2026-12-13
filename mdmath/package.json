@@ -1,0 +1,10 @@
+{
+  "name": "mdmath",
+  "private": true,
+  "scripts": { "test": "node --test test.cjs" },
+  "dependencies": {
+    "katex": "^0.19.0",
+    "marked": "^18.1.0",
+    "vditor": "^4.0.0"
+  }
+}

@@ -43,6 +43,18 @@ def rotate_coordinates(x, y, angle_degrees):
     return rotated_x, rotated_y
 
 
+def window_amplitudes(result, window, angle, pixels_per_unit):
+    """Half the 2–98 percentile range of unsmoothed, observed positions."""
+    mask = ((result.time >= window[0]) & (result.time <= window[1])
+            & np.isfinite(result.x) & np.isfinite(result.y))
+    if np.count_nonzero(mask) < 2:
+        return None
+    x, y = rotate_coordinates(result.x[mask], -result.y[mask], angle)
+    low, high = np.percentile([x, y], [2, 98], axis=1)
+    ax, ay = (high - low) / (2 * pixels_per_unit)
+    return {'x': float(ax), 'y': float(ay)}
+
+
 def longest_valid_run(t, x, y):
     """Never bridge a missing observation for period estimation."""
     valid = np.isfinite(t) & np.isfinite(x) & np.isfinite(y)

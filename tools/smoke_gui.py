@@ -9,6 +9,7 @@ from matplotlib.backend_bases import MouseEvent
 from balllab.app import BallLab, SelectionDialog, TrackPreview
 from balllab.tracking import TrackResult, TrackingConfig
 from balllab.analysis import choose_window
+from balllab.calibration import ReferenceDialog
 from tools._smoke_media import sample_video_path
 
 app = BallLab()
@@ -41,6 +42,29 @@ app.update()
 folder = app.export_one(path,'validation/gui_exports',1,app.plot_settings())
 meta = json.loads((folder/'parameters.json').read_text(encoding='utf-8'))
 assert meta['tracking']['sample_step'] == 1
+# Exercise the real two-point controls and the main application's apply path.
+def mark_reference():
+    dialog = next(child for child in app.winfo_children() if isinstance(child, ReferenceDialog))
+    dialog.update_idletasks()
+    for point in ((340, 940), (740, 900)):
+        pos = dialog.ax.transData.transform(point)
+        event = MouseEvent('button_press_event', dialog.canvas, *pos, button=1)
+        dialog.canvas.callbacks.process('button_press_event', event)
+    dialog.length.set('25')
+    dialog.apply()
+
+app.after(200, mark_reference)
+app.calibrate_video()
+ref = app.length_references[path]
+np.testing.assert_allclose(ref.points, ((340, 940), (740, 900)), atol=1e-6)
+assert ref.unit == 'cm' and not app.flags['normalize'].get()
+assert app.rotations[path] == ref.angle
+folder = app.export_one(path,'validation/gui_exports',1,app.plot_settings())
+meta = json.loads((folder/'parameters.json').read_text(encoding='utf-8'))
+assert meta['length_reference']['distance'] == 25 and meta['axis_reference']['time_s'] == 0
+assert meta['window_amplitude_p02_p98']['x'] > 0 and meta['unit'] == 'cm'
+app.clear_reference()
+assert app.plot_settings()[1:] == (1., 'px') and app.rotations[path] == 0
 # Editing next-run settings must not falsify export provenance.
 app.configs[path] = TrackingConfig(sample_step=9)
 app.export_one(path,'validation/gui_exports',1,app.plot_settings())

@@ -43,6 +43,7 @@ class TrackResult:
     tracking_strategy: str = 'generic'  # generic, seeded_template, seeded_hue, auto_hue
     color_gate_enabled: bool = False
     auto_acquired: bool = False
+    ambiguous_samples: int = 0  # observations withheld after a discontinuous target switch
 
 
 def _check_cancel(cancel: Callable[[], bool] | None) -> None:
@@ -174,6 +175,79 @@ def _bounded_prediction(last: np.ndarray, velocity: np.ndarray, elapsed: int,
     if length > limit:
         displacement = displacement * (limit / length)
     return last + displacement
+
+
+@dataclass
+class _Candidate:
+    center: np.ndarray
+    area: float
+    color: np.ndarray
+    score: float
+
+
+class _IdentityGuard:
+    """Keep a discontinuous lookalike separate from the last measured target."""
+
+    def __init__(self, step, fps, diagonal):
+        self.step = step
+        self.rival_timeout = max(3 * step, .4 * fps)
+        self.diagonal = diagonal
+        self.streak = 0
+        self.residual = 0.
+        self.rival = None
+        self.rival_index = 0
+        self.rival_velocity = np.zeros(2)
+        self.ambiguous_samples = 0
+
+    def select(self, candidates, prediction, velocity, index, elapsed, typical_area):
+        # A competing track is evidence only while recently observed.
+        if self.rival is not None and index - self.rival_index > self.rival_timeout:
+            self.rival = None
+            self.streak = 0
+        if not candidates:
+            if elapsed > 2 * self.step:
+                self.streak = 0
+            return None
+        best = max(candidates, key=lambda c: c.score)
+        if prediction is not None:
+            # Recent prediction error allows for acceleration and sparse sampling.
+            # The size floor allows ordinary centroid jitter on a small sticker.
+            tolerance = max(1.25 * math.sqrt(typical_area), 3 * self.residual + 2.)
+            if self.rival is not None:
+                rival_elapsed = index - self.rival_index
+                rival_prediction = _bounded_prediction(self.rival, self.rival_velocity, rival_elapsed, self.diagonal)
+                compatible = []
+                rival_match = None
+                nearest = tolerance
+                for candidate in candidates:
+                    d_target = float(np.linalg.norm(candidate.center - prediction))
+                    d_rival = float(np.linalg.norm(candidate.center - rival_prediction))
+                    if d_target <= tolerance and d_target + tolerance / 2 < d_rival:
+                        compatible.append(candidate)
+                    elif d_rival <= nearest:
+                        nearest, rival_match = d_rival, candidate
+                if rival_match is not None:
+                    self.rival_velocity = (rival_match.center - self.rival) / rival_elapsed
+                    self.rival, self.rival_index = rival_match.center, index
+                if not compatible:
+                    self.streak = 0
+                    self.ambiguous_samples += 1
+                    return None
+                best = max(compatible, key=lambda c: c.score)
+                self.rival = None
+            elif self.streak >= 4 and np.linalg.norm(best.center - prediction) > tolerance:
+                compatible = [c for c in candidates if np.linalg.norm(c.center - prediction) <= tolerance]
+                if not compatible:
+                    self.rival, self.rival_index = best.center, index
+                    self.rival_velocity = velocity.copy()
+                    self.streak = 0
+                    self.ambiguous_samples += 1
+                    return None
+                best = max(compatible, key=lambda c: c.score)
+            error = float(np.linalg.norm(best.center - prediction))
+            self.residual = .75 * self.residual + .25 * error if self.streak else 0.
+        self.streak += 1
+        return best
 
 
 def _auto_color_seed(frame: np.ndarray, region: np.ndarray):
@@ -322,6 +396,7 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
     min_area = max(2.0, config.min_area * sx * sy)
     max_area = config.max_area_ratio * size[0] * size[1]
     diagonal = math.hypot(*size)
+    guard = _IdentityGuard(config.sample_step, fps, diagonal)
     try:
         _skip_frames(cap, start_index, cancel)
         index = start_index
@@ -364,8 +439,9 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
                     foreground &= cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 1] >= 65
             mask = foreground.astype(np.uint8)
             number, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-            best = None
-            best_score = -1.0
+            candidates = []
+            elapsed = index - last_index if last is not None else 0
+            prediction = None if last is None else _bounded_prediction(last, velocity, elapsed, diagonal)
             # Velocity and timestamps use source frames, not processed samples.
             # An identical occlusion must allow the same reacquisition distance
             # when sample_step changes (otherwise subsampling traps a stale track).
@@ -385,8 +461,6 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
                 area_penalty = 1.0
                 motion = 0.75
                 if last is not None:
-                    elapsed = index - last_index
-                    prediction = _bounded_prediction(last, velocity, elapsed, diagonal)
                     # A widening gate helps short occlusions, but must not grow
                     # without bound: after a long loss that would silently adopt
                     # any similarly coloured moving object anywhere in the frame.
@@ -420,9 +494,8 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
                 contrast = min(1.0, float(np.median(
                     difference[by:by + bh, bx:bx + bw][component])) / 80)
                 score = 0.35 * appearance + 0.30 * motion + 0.20 * shape + 0.15 * contrast
-                if score > best_score:
-                    best_score = score
-                    best = center.copy(), float(area), color
+                candidates.append(_Candidate(center, float(area), color, score))
+            best = guard.select(candidates, prediction, velocity, index, elapsed, typical_area)
             times.append(index / fps)
             if best is None:
                 xs.append(float("nan"))
@@ -430,9 +503,10 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
                 confidences.append(0.0)
                 misses += 1
                 # Predictions eventually become untrustworthy after a long gap.
-                velocity *= 0.8 ** config.sample_step
+                if guard.rival is None:
+                    velocity *= 0.8 ** config.sample_step
             else:
-                center, area, color = best
+                center, area, color = best.center, best.area, best.color
                 if last is not None:
                     measured_velocity = (center - last) / (index - last_index)
                     velocity = 0.4 * velocity + 0.6 * measured_velocity
@@ -441,7 +515,7 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
                 template = color if template is None else 0.95 * template + 0.05 * color
                 xs.append(float(center[0] / sx))
                 ys.append(float(center[1] / sy))
-                confidences.append(float(np.clip(best_score, 0, 1)))
+                confidences.append(float(np.clip(best.score, 0, 1)))
                 misses = 0
             if progress:
                 fraction = 0.15 + 0.84 * min(1.0, (index + 1 - start_index) / max(1, count - start_index)) if count else 0.15
@@ -456,6 +530,6 @@ def process_video(path: str | os.PathLike[str], config: TrackingConfig,
                            np.asarray(ys, dtype=float), np.asarray(confidences, dtype=float),
                            fps, width, height, str(Path(path)),
                            not (math.isfinite(raw_fps) and raw_fps > 0),
-                           tracking_strategy, seed_hue is not None, auto_acquired)
+                           tracking_strategy, seed_hue is not None, auto_acquired, guard.ambiguous_samples)
     finally:
         cap.release()

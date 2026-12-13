@@ -47,25 +47,25 @@ class AmbiguousTargetStressTests(unittest.TestCase):
             return 0
         def release(self): pass
 
-    def scenario(self, distractor):
+    def scenario(self, distractor, step=1, offset=-16, rival_start=35, rival_end=90, hide_ball=True):
         frames, truth = [], []
         for index in range(90):
             frame = np.full((160, 320, 3), 215, dtype=np.uint8)
             # Ball moves 1 px/frame, disappears for 15 frames, then resumes.
             ball = (40 + index, 80)
             truth.append(ball)
-            if not 35 <= index < 50:
+            if not hide_ball or not 35 <= index < 50:
                 cv2.circle(frame, ball, 5, (20, 20, 20), -1)
             # Similar appearance; starts during occlusion 16 px above the true
             # motion path, then continues in the same direction after reappearance.
-            if distractor and index >= 35:
-                cv2.circle(frame, (40 + index, 64), 5, (20, 20, 20), -1)
+            if distractor and rival_start <= index < rival_end:
+                cv2.circle(frame, (40 + index, 80 + offset), 5, (20, 20, 20), -1)
             frames.append(frame)
         bg = np.full((160, 320, 3), 215, dtype=np.uint8)
         with patch.object(tracking, '_capture', side_effect=lambda _: self.Capture(frames)), \
              patch.object(tracking, '_background', return_value=bg):
-            result = process_video('synthetic', TrackingConfig(seed=(40, 80)))
-        return result, np.asarray(truth)
+            result = process_video('synthetic', TrackingConfig(seed=(40, 80), sample_step=step))
+        return result, np.asarray(truth)[::step]
 
     def test_clean_short_occlusion_reacquires_without_filling_gap(self):
         result, truth = self.scenario(False)
@@ -125,16 +125,35 @@ class AmbiguousTargetStressTests(unittest.TestCase):
         self.assertTrue(np.all(np.isnan(result.x[25:])))
         self.assertTrue(np.all(result.confidence[25:] == 0))
 
-    @unittest.expectedFailure
     def test_close_indistinguishable_distractor_is_not_silently_tracked(self):
-        # Identity is fundamentally ambiguous while the ball is hidden: a
-        # deterministic tracker cannot tell the remaining identical object
-        # from the ball. This records the currently known unsafe failure, not
-        # a claim that this configuration is safely handled.
         result, truth = self.scenario(True)
         error = np.hypot(result.x[50:] - truth[50:, 0], result.y[50:] - truth[50:, 1])
         self.assertFalse(np.any(np.isfinite(error) & (error > 5)))
         self.assertTrue(np.all(np.isnan(result.x[35:50])))
+        self.assertTrue(np.all(np.isnan(result.y[35:50])))
+        self.assertTrue(np.all(result.confidence[35:50] == 0))
+        self.assertTrue(np.all(error < 1))
+        self.assertEqual(result.ambiguous_samples, 15)
+
+    def test_identity_guard_handles_delayed_and_subsampled_distractors(self):
+        for step, start, end in [(1, 37, 90), (2, 35, 90), (3, 35, 50), (1, 35, 38)]:
+            with self.subTest(step=step, start=start, end=end):
+                result, truth = self.scenario(True, step, 18, start, end)
+                frames = np.arange(0, 90, step)
+                hidden = (frames >= 35) & (frames < 50)
+                self.assertTrue(np.isnan(result.x[hidden]).all())
+                self.assertTrue((result.confidence[hidden] == 0).all())
+                errors = np.hypot(result.x - truth[:, 0], result.y - truth[:, 1])
+                self.assertTrue((errors[~hidden] < 1).all())
+
+    def test_identical_replacement_on_same_path_produces_identical_observations(self):
+        # If replacement leaves exactly the same image evidence, high scores
+        # cannot establish identity. Keep this negative control explicit.
+        replaced, _ = self.scenario(True, offset=0, rival_end=50)
+        clean, _ = self.scenario(False, hide_ball=False)
+        for key in ('x', 'y', 'confidence'):
+            np.testing.assert_array_equal(getattr(replaced, key), getattr(clean, key))
+        self.assertEqual(replaced.ambiguous_samples, clean.ambiguous_samples)
 
 
 class TrackingTests(unittest.TestCase):

@@ -23,9 +23,11 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.widgets import RangeSlider, RectangleSelector
 
 from .tracking import TrackingConfig, TrackResult, process_video, read_first_frame, read_frame_at_seconds
-from .analysis import choose_window, transform, estimate_phase, choose_phase_window, rotate_coordinates
+from .analysis import choose_window, transform, estimate_phase, choose_phase_window, rotate_coordinates, window_amplitudes
 from .vision_api import VisionSettings, locate_ball, endpoint
 from .vision_dialog import VisionConfigDialog
+from .calibration import ReferenceDialog
+from .simulation_ui import SimulationWindow
 
 
 class SelectionDialog(tk.Toplevel):
@@ -183,6 +185,9 @@ def tracking_strategy_text(result, config):
         text += '；未能自动建立彩贴颜色模型，建议手动点选彩贴中心后重新分析'
     elif strategy == 'seeded_template' and config.mode in ('auto', 'color'):
         text += '；若球有彩贴，检查点击是否落在彩色贴纸中心'
+    ambiguous = getattr(result, 'ambiguous_samples', 0)
+    if ambiguous:
+        text += f'；全段有 {ambiguous} 个采样点因目标身份存疑而留空，请核对缺口并按需重新选点'
     return text + '；请用视频核对，策略并非准确率'
 
 
@@ -204,6 +209,8 @@ class BallLab(tk.Tk):
         self.windows = {}
         self.choices = {}
         self.rotations = {}
+        self.axis_references = {}
+        self.length_references = {}
         self.current = None
         self.events = queue.Queue()
         self.stop = threading.Event()
@@ -245,6 +252,7 @@ class BallLab(tk.Tk):
         ttk.Label(top, text='小球轨迹实验室', font=('Microsoft YaHei', 19, 'bold')).pack(side='left')
         ttk.Label(top, text='  视频 → 坐标 → 李萨如图', foreground='#526176').pack(side='left', padx=15)
         ttk.Button(top, text='使用说明', command=self.help).pack(side='right')
+        ttk.Button(top, text='三维模拟器', command=self.open_simulation).pack(side='right', padx=8)
         body = ttk.Panedwindow(self, orient='horizontal')
         body.pack(fill='both', expand=True, padx=10)
         left_shell, right = ttk.Frame(body), ttk.Frame(body, padding=8)
@@ -310,7 +318,11 @@ class BallLab(tk.Tk):
         ttk.Entry(r, textvariable=self.scale, width=8).pack(side='left', padx=5)
         ttk.Entry(r, textvariable=self.unit, width=6).pack(side='left')
         ttk.Button(r, text='应用', command=self.redraw).pack(side='left', padx=3)
-        ttk.Label(exporting, text='例：100 像素 = 1 cm，填 100 和 cm。\n默认单位 px；y 轴朝上；居中原点为窗口中心。', foreground='#64748b').pack(anchor='w', pady=5)
+        ttk.Label(exporting, text='上方为未做两点定标时的通用比例。', foreground='#64748b').pack(anchor='w', pady=3)
+        ttk.Button(exporting, text='在视频上点两点：校轴 / 长度标定', command=self.calibrate_video).pack(fill='x')
+        self.reference_status = tk.StringVar(value='选中视频后可标定。')
+        ttk.Label(exporting, textvariable=self.reference_status, wraplength=310).pack(anchor='w')
+        ttk.Button(exporting, text='清除此视频的两点标定', command=self.clear_reference).pack(anchor='w', pady=3)
         ttk.Button(exporting, text='导出当前图 / CSV / 参数', command=self.export_current).pack(fill='x', pady=3)
         ttk.Button(exporting, text='批量导出已完成视频', command=self.export_all).pack(fill='x', pady=3)
         toggles = ttk.Frame(right)
@@ -423,6 +435,7 @@ class BallLab(tk.Tk):
         keep = [p for p in self.paths if p not in removed]
         for p in removed:
             for d in (self.configs, self.results, self.result_configs, self.windows, self.choices, self.rotations,
+                      self.axis_references, self.length_references,
                       self.ai_states, self.seed_sources, self.analysis_seed_sources, self.result_seed_sources):
                 d.pop(p, None)
         self.tree.delete(*self.tree.get_children())
@@ -430,6 +443,7 @@ class BallLab(tk.Tk):
         for i, p in enumerate(keep):
             self.tree.insert('', 'end', iid=str(i), text=Path(p).name, values=('已完成' if p in self.results else '待分析',))
         self.current = None
+        self.reference_status.set('选中视频后可标定。')
         self.empty_plot()
         self.update_target_status()
         self.update_ai_status()
@@ -564,6 +578,7 @@ class BallLab(tk.Tk):
         if path:
             self.trim_text.set(f'{self.configs[path].start_seconds:g}')
             self.rotation_text.set(f'{self.rotations.get(path, 0.):g}')
+            self.update_reference_status(path)
             self.phase_info.set('相位：未计算；点击“计算相位”，使用当前窗口拟合。')
         if path in self.results:
             self.current = path
@@ -658,7 +673,11 @@ class BallLab(tk.Tk):
                     self.windows[p] = (choice.start, choice.end)
                     rate = np.mean(np.isfinite(result.x) & np.isfinite(result.y))
                     strategy = getattr(result, 'tracking_strategy', 'unknown')
-                    self.tree.set(str(i), 'state', f'需选点 {rate:.0%}' if strategy == 'generic' and used_config.mode == 'auto' and used_config.seed is None else f'完成 {rate:.0%}')
+                    needs_seed = strategy == 'generic' and used_config.mode == 'auto' and used_config.seed is None
+                    state = '需选点' if needs_seed else '完成'
+                    if result.ambiguous_samples:
+                        state = '需核对/选点'
+                    self.tree.set(str(i), 'state', f'{state} {rate:.0%}')
                     if self.selected_path() == p or self.current is None:
                         self.tree.selection_set(str(i))
                         self.current = p
@@ -746,19 +765,65 @@ class BallLab(tk.Tk):
             t = self.results[self.current].time
             self.slider.set_val((float(t[0]), float(t[-1])))
 
+    def update_reference_status(self, path):
+        length = self.length_references.get(path)
+        axis = '夹点/两点轴' if path in self.axis_references else '当前轴'
+        scale = f'{length.span:.1f} px = {length.distance:g} {length.unit}' if length else '使用通用比例'
+        self.reference_status.set(f'{axis} {self.rotations.get(path, 0.):.2f}° · {scale}')
+
+    def calibrate_video(self):
+        path = self.selected_path()
+        if not path:
+            return messagebox.showinfo('选择视频', '请先选中一个视频。')
+        try:
+            frame, time_s = read_frame_at_seconds(path, self.configs[path].start_seconds)
+        except (ValueError, cv2.error) as exc:
+            return messagebox.showerror('无法读取标定画面', str(exc))
+        dialog = ReferenceDialog(self, path, frame, time_s)
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        mode, ref = dialog.result
+        if mode != '只标定长度':
+            self.set_rotation(path, ref.angle)
+            self.axis_references[path] = ref
+        if ref.distance is not None:
+            self.length_references[path] = ref
+            self.flags['normalize'].set(False)
+        self.update_reference_status(path)
+        self.redraw()
+
+    def clear_reference(self):
+        path = self.selected_path()
+        if path is None:
+            return
+        if self.axis_references.pop(path, None) is not None:
+            self.set_rotation(path, 0.)
+        self.length_references.pop(path, None)
+        self.update_reference_status(path)
+        self.redraw()
+
+    def set_rotation(self, path, angle):
+        if not np.isfinite(angle):
+            raise ValueError('角度必须为有限数值。')
+        if path in self.results:
+            r = self.results[path]
+            x, y = rotate_coordinates(r.x, -r.y, angle)
+            self.choices[path] = choose_window(r.time, x, y)
+        self.rotations[path] = angle
+        self.rotation_text.set(f'{angle:.8g}')
+        self.phase_info.set('坐标轴已旋转；相位需重新计算。原始 CSV 不受影响。')
+
     def apply_rotation(self):
         if not self.current:
             return messagebox.showinfo('暂无结果', '请先完成并选中一个视频。')
         try:
             angle = float(self.rotation_text.get())
-            r = self.results[self.current]
-            x, y = rotate_coordinates(r.x, -r.y, angle)
-            choice = choose_window(r.time, x, y)
+            self.set_rotation(self.current, angle)
         except (ValueError, TypeError) as exc:
             return messagebox.showerror('旋转设置无效', str(exc))
-        self.rotations[self.current] = angle
-        self.choices[self.current] = choice
-        self.phase_info.set('坐标轴已旋转；相位需重新计算。原始 CSV 不受影响。')
+        self.axis_references.pop(self.current, None)
+        self.update_reference_status(self.current)
         self.redraw()
 
     def show_phase(self):
@@ -788,14 +853,15 @@ class BallLab(tk.Tk):
         self.slider.set_val((choice.start, choice.end))
         self.phase_info.set(f'拟合整个分析段，起点 {choice.start:.3f}s：目标 {choice.target_pi:g}π，估计 {choice.achieved_pi:.3f}π，误差 {choice.error_pi:.3f}π（容差 0.1π）。不同频率时相位随时间变化，不保证闭合。')
 
-    def plot_settings(self):
-        scale = float(self.scale.get())
+    def plot_settings(self, path=None):
+        ref = self.length_references.get(path if path is not None else self.current)
+        scale = ref.scale if ref else float(self.scale.get())
         if not np.isfinite(scale) or scale <= 0:
             raise ValueError('像素 / 单位必须为正数。')
-        return {k: v.get() for k,v in self.flags.items()}, scale, self.unit.get().strip() or 'px'
+        return {k: v.get() for k,v in self.flags.items()}, scale, ref.unit if ref else self.unit.get().strip() or 'px'
 
     def draw_result(self, fig, path, settings=None):
-        flags, scale, unit = settings or self.plot_settings()
+        flags, scale, unit = settings or self.plot_settings(path)
         result = self.results[path]
         start, end = self.windows[path]
         angle = getattr(self, 'rotations', {}).get(path, 0.)
@@ -830,7 +896,6 @@ class BallLab(tk.Tk):
             ids = np.flatnonzero(valid)[::max(1, int(np.ceil(valid.sum()/10000)))]
             ids = np.union1d(ids, np.flatnonzero(isolated))
             dots = ax.scatter(x[ids], y[ids], c=tt[ids], cmap='viridis', s=5, zorder=3)
-            fig.colorbar(dots, ax=ax, label='时间 / s', shrink=.75)
         if valid.any():
             valid_ids = np.flatnonzero(valid)
             first, last = int(valid_ids[0]), int(valid_ids[-1])
@@ -856,7 +921,14 @@ class BallLab(tk.Tk):
             ax.axvline(0, color='#94a3b8', lw=.6)
         if flags['equal']:
             ax.set_aspect('equal', adjustable='box')
-        fig.tight_layout(pad=1.5)
+        # Reserve the same footer in both modes. A colorbar attached to the
+        # trajectory axes steals its width and shifts an equal-aspect plot.
+        fig.tight_layout(pad=1.5, rect=(0, .12, 1, 1))
+        if flags['color'] and valid.any():
+            bar = fig.add_axes([.35, .075, .30, .015])
+            fig.colorbar(dots, cax=bar, orientation='horizontal')
+            bar.text(1.05, .5, '时间 / s', transform=bar.transAxes, va='center', fontsize=8)
+            bar.tick_params(labelsize=8, pad=1)
         return tt, x, y
 
     def redraw(self):
@@ -878,7 +950,12 @@ class BallLab(tk.Tk):
             freq = lambda f: f'{f:.4f} Hz' if f is not None else '不明确'
             source = getattr(self, 'result_seed_sources', {}).get(self.current, '未知')
             angle = getattr(self, 'rotations', {}).get(self.current, 0.)
+            _, scale, unit = self.plot_settings()
+            amplitudes = window_amplitudes(r, (lo, hi), angle, scale)
+            amp_text = (f'窗口振幅（2–98%半差） Ax={amplitudes["x"]:.3g}、Ay={amplitudes["y"]:.3g} {unit}。'
+                        if amplitudes else '窗口观测不足，无法估计振幅。')
             self.detail.set(timing_warning + f'全段有坐标 {rate:.1%}（不是准确率）；当前窗口缺失 {int((~selected).sum())}/{len(selected)} 采样点、{gaps} 处缺口。'
+                f' {amp_text}'
                 f'\n结果实际设置：{cfg.mode}，每 {cfg.sample_step} 帧，最长边 {cfg.max_width}，去头 {cfg.start_seconds:g}s，起点 {seed_text}（{source}）；坐标轴旋转 {angle:g}°。'
                 f'\n实际策略：{tracking_strategy_text(r, cfg)}'
                 f'\n分析段主频 fx={freq(c.fx)}，fy={freq(c.fy)}；以下为自动建议而非当前手动窗口：{c.note}'
@@ -895,6 +972,9 @@ class BallLab(tk.Tk):
         tt, x, y = self.draw_result(fig, path, settings)
         fig.savefig(folder / 'trajectory.png', dpi=180, facecolor='white')
         flags, scale, unit = settings
+        axis_ref = getattr(self, 'axis_references', {}).get(path)
+        length_ref = getattr(self, 'length_references', {}).get(path)
+        angle = getattr(self, 'rotations', {}).get(path, 0.)
         with (folder/'raw_coordinates.csv').open('w', newline='', encoding='utf-8-sig') as f:
             writer = csv.writer(f)
             writer.writerow(['time_s','x_pixel_right','y_pixel_down','confidence'])
@@ -909,8 +989,12 @@ class BallLab(tk.Tk):
                         tracking_strategy=getattr(r, 'tracking_strategy', 'unknown'),
                         color_gate_enabled=getattr(r, 'color_gate_enabled', None),
                         auto_acquired=getattr(r, 'auto_acquired', None),
+                        ambiguous_samples=getattr(r, 'ambiguous_samples', None),
                         seed_source=getattr(self, 'result_seed_sources', {}).get(path, '未知'),
-                        axes_rotation_degrees=getattr(self, 'rotations', {}).get(path, 0.),
+                        axes_rotation_degrees=angle,
+                        axis_reference=asdict(axis_ref) if axis_ref else None,
+                        length_reference=asdict(length_ref) if length_ref else None,
+                        window_amplitude_p02_p98=window_amplitudes(r, self.windows[path], angle, scale),
                         plot=flags, pixels_per_unit=scale, unit=unit,
                         notes='原始 y 向下；绘图 y 向上。居中与振幅均按所选窗口的2%/98%分位估计。NaN为跟踪缺失，不补线。采样间隔>1可能混叠。')
         (folder/'parameters.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -927,7 +1011,7 @@ class BallLab(tk.Tk):
         if not paths:
             return messagebox.showinfo('暂无结果', '请先完成视频分析。')
         try:
-            settings = self.plot_settings()
+            settings = {p: self.plot_settings(p) for p in paths}
         except ValueError as exc:
             return messagebox.showerror('标定无效', str(exc))
         folder = filedialog.askdirectory(title='选择导出目录（同名子目录中的结果会覆盖）')
@@ -937,15 +1021,18 @@ class BallLab(tk.Tk):
             self.configure(cursor='watch')
             self.update_idletasks()
             for p in paths:
-                self.export_one(p, folder, self.paths.index(p)+1, settings)
-            messagebox.showinfo('导出完成', f'已导出 {len(paths)} 个视频：\nPNG 图、完整原始坐标 CSV、窗口坐标 CSV、参数 JSON。\n每个视频保留自己的时间窗口，使用当前显示开关和标定设置。')
+                self.export_one(p, folder, self.paths.index(p)+1, settings[p])
+            messagebox.showinfo('导出完成', f'已导出 {len(paths)} 个视频：\nPNG 图、完整原始坐标 CSV、窗口坐标 CSV、参数 JSON。\n每段使用各自的时间窗口、轴向和标定。')
         except Exception as exc:
             messagebox.showerror('导出失败', str(exc))
         finally:
             self.configure(cursor='')
 
+    def open_simulation(self):
+        SimulationWindow(self)
+
     def help(self):
-        messagebox.showinfo('快速上手', '1. 添加多个视频或整个文件夹。\n2. 推荐为每个视频“框选区域 / 小球”：拖框包含全部运动轨迹，再单击球心。\n3. 自动模式适合固定相机和明显运动；背景复杂时用深色 / 亮色 / 彩色模式。\n4. 开始分析。下方拖动时间条的两端；也可输入精确起止时间。\n5. 自动配平寻找 x、y 各自接近整数周期的窗口，不改变真实频率。\n6. 归一化统一两轴振幅；5 点平滑会影响高频细节，默认关闭。\n7. 导出 PNG 和 CSV。原始 CSV 保留像素坐标与缺失值。\n\n拍摄建议：固定相机，尽量正对摆动平面；背景简洁、照明均匀，多记录若干周期。自动识别可能把其他运动物体当成球，必须检查结果。\n本软件不做透视矫正，不保证任意视频都可自动识别。')
+        messagebox.showinfo('快速上手', '1. 添加多个视频或整个文件夹。\n2. 推荐为每个视频“框选区域 / 小球”：拖框包含全部运动轨迹，再单击球心。\n3. 自动模式适合固定相机和明显运动；背景复杂时用深色 / 亮色 / 彩色模式。\n4. 开始分析。下方拖动时间条的两端；也可输入精确起止时间。\n5. 自动配平寻找 x、y 各自接近整数周期的窗口，不改变真实频率。\n6. 归一化统一两轴振幅；5 点平滑会影响高频细节，默认关闭。\n7. 导出 PNG 和 CSV。原始 CSV 保留像素坐标与缺失值。\n8. 点击右上角“三维模拟器”，可输入 Y 形摆参数，加入节点质量、三维绳约束近似、空气阻力和电机周期驱动。\n\n拍摄建议：固定相机，尽量正对摆动平面；背景简洁、照明均匀，多记录若干周期。自动识别可能把其他运动物体当成球，必须检查结果。\n本软件不做透视矫正，不保证任意视频都可自动识别。')
 
     def close(self):
         if self.running and not messagebox.askyesno('退出', '分析仍在进行，确定停止并退出？未导出的结果不会保存。'):

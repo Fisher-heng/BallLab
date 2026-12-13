@@ -25,6 +25,8 @@ class UiStatusTests(unittest.TestCase):
         manual = tracking_strategy_text(SimpleNamespace(tracking_strategy='seeded_template'), TrackingConfig(seed=(1, 2)))
         self.assertIn('未启用色相约束', manual)
         self.assertIn('贴纸中心', manual)
+        uncertain = tracking_strategy_text(SimpleNamespace(tracking_strategy='auto_hue', ambiguous_samples=3), cfg)
+        self.assertIn('3 个采样点因目标身份存疑而留空', uncertain)
 
     def test_selection_status_shows_pending_edits(self):
         path = str(Path('v.mp4'))
@@ -45,7 +47,8 @@ class UiStatusTests(unittest.TestCase):
         path = 'video.mp4'
         t = np.arange(3, dtype=float)
         result = TrackResult(t, t + 100, t + 200, np.ones(3), 30, 640, 480, path,
-                             tracking_strategy='auto_hue', color_gate_enabled=True, auto_acquired=True)
+                             tracking_strategy='auto_hue', color_gate_enabled=True, auto_acquired=True,
+                             ambiguous_samples=1)
         cfg = TrackingConfig(mode='auto', sample_step=2)
         flags = {'components': False, 'normalize': False, 'smooth': False,
                  'color': False, 'center': False, 'equal': True}
@@ -58,6 +61,7 @@ class UiStatusTests(unittest.TestCase):
         self.assertEqual(data['tracking_strategy'], 'auto_hue')
         self.assertTrue(data['color_gate_enabled'])
         self.assertTrue(data['auto_acquired'])
+        self.assertEqual(data['ambiguous_samples'], 1)
         self.assertEqual(data['tracking']['sample_step'], 2)
 
     def test_unseeded_auto_does_not_require_confirmation(self):
