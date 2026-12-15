@@ -28,6 +28,7 @@ from .vision_api import VisionSettings, locate_ball, endpoint
 from .vision_dialog import VisionConfigDialog
 from .calibration import ReferenceDialog
 from .simulation_ui import SimulationWindow
+from .resonance_ui import ResonanceWindow
 
 
 class SelectionDialog(tk.Toplevel):
@@ -211,6 +212,8 @@ class BallLab(tk.Tk):
         self.rotations = {}
         self.axis_references = {}
         self.length_references = {}
+        self.scan_metadata = {}
+        self.resonance_window = None
         self.current = None
         self.events = queue.Queue()
         self.stop = threading.Event()
@@ -253,6 +256,10 @@ class BallLab(tk.Tk):
         ttk.Label(top, text='  视频 → 坐标 → 李萨如图', foreground='#526176').pack(side='left', padx=15)
         ttk.Button(top, text='使用说明', command=self.help).pack(side='right')
         ttk.Button(top, text='三维模拟器', command=self.open_simulation).pack(side='right', padx=8)
+        style = ttk.Style(self)
+        style.configure('Report.TButton', foreground='white', background='#1557a6', font=('Microsoft YaHei', 10, 'bold'))
+        style.map('Report.TButton', background=[('active', '#104687')])
+        ttk.Button(top, text='闭合与锁相分析', style='Report.TButton', command=self.open_resonance).pack(side='right')
         body = ttk.Panedwindow(self, orient='horizontal')
         body.pack(fill='both', expand=True, padx=10)
         left_shell, right = ttk.Frame(body), ttk.Frame(body, padding=8)
@@ -435,7 +442,7 @@ class BallLab(tk.Tk):
         keep = [p for p in self.paths if p not in removed]
         for p in removed:
             for d in (self.configs, self.results, self.result_configs, self.windows, self.choices, self.rotations,
-                      self.axis_references, self.length_references,
+                      self.axis_references, self.length_references, self.scan_metadata,
                       self.ai_states, self.seed_sources, self.analysis_seed_sources, self.result_seed_sources):
                 d.pop(p, None)
         self.tree.delete(*self.tree.get_children())
@@ -1028,11 +1035,21 @@ class BallLab(tk.Tk):
         finally:
             self.configure(cursor='')
 
+    def open_resonance(self):
+        if not self.results:
+            return messagebox.showinfo('暂无轨迹', '请先完成至少一段视频分析。')
+        if self.resonance_window and self.resonance_window.winfo_exists():
+            self.resonance_window.reload(self.current)
+            self.resonance_window.deiconify()
+            self.resonance_window.lift()
+        else:
+            self.resonance_window = ResonanceWindow(self)
+
     def open_simulation(self):
         SimulationWindow(self)
 
     def help(self):
-        messagebox.showinfo('快速上手', '1. 添加多个视频或整个文件夹。\n2. 推荐为每个视频“框选区域 / 小球”：拖框包含全部运动轨迹，再单击球心。\n3. 自动模式适合固定相机和明显运动；背景复杂时用深色 / 亮色 / 彩色模式。\n4. 开始分析。下方拖动时间条的两端；也可输入精确起止时间。\n5. 自动配平寻找 x、y 各自接近整数周期的窗口，不改变真实频率。\n6. 归一化统一两轴振幅；5 点平滑会影响高频细节，默认关闭。\n7. 导出 PNG 和 CSV。原始 CSV 保留像素坐标与缺失值。\n8. 点击右上角“三维模拟器”，可输入 Y 形摆参数，加入节点质量、三维绳约束近似、空气阻力和电机周期驱动。\n\n拍摄建议：固定相机，尽量正对摆动平面；背景简洁、照明均匀，多记录若干周期。自动识别可能把其他运动物体当成球，必须检查结果。\n本软件不做透视矫正，不保证任意视频都可自动识别。')
+        messagebox.showinfo('快速上手', '1. 添加多个视频或整个文件夹。\n2. 推荐为每个视频“框选区域 / 小球”：拖框包含全部运动轨迹，再单击球心。\n3. 自动模式适合固定相机和明显运动；背景复杂时用深色 / 亮色 / 彩色模式。\n4. 开始分析。下方拖动时间条的两端；也可输入精确起止时间。\n5. 自动配平寻找 x、y 各自接近整数周期的窗口，不改变真实频率。\n6. 归一化统一两轴振幅；5 点平滑会影响高频细节，默认关闭。\n7. 导出 PNG 和 CSV。原始 CSV 保留像素坐标与缺失值。\n8. 点击右上角“三维模拟器”，可输入 Y 形摆参数，加入节点质量、三维绳约束近似、空气阻力和电机周期驱动。\n9. 分析完成后点“闭合与锁相分析”，设置目标频率比并勾选图表。跨视频扫描请逐段填写独立测得的小振幅基准频率。\n\n拍摄建议：固定相机，尽量正对摆动平面；背景简洁、照明均匀，多记录若干周期。自动识别可能把其他运动物体当成球，必须检查结果。\n本软件不做透视矫正，不保证任意视频都可自动识别。')
 
     def close(self):
         if self.running and not messagebox.askyesno('退出', '分析仍在进行，确定停止并退出？未导出的结果不会保存。'):
