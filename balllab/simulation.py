@@ -170,10 +170,33 @@ class YPendulumParameters:
     dt_s: float = 1.0 / 600.0
     wind_mps: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
+    # Keep the original upper_length_m as the default for both arms.
+    left_upper_length_m: float | None = None
+    right_upper_length_m: float | None = None
+
+    @property
+    def upper_lengths_m(self) -> tuple[float, float]:
+        left = self.upper_length_m if self.left_upper_length_m is None else self.left_upper_length_m
+        right = self.upper_length_m if self.right_upper_length_m is None else self.right_upper_length_m
+        return left, right
+
+    def junction_geometry(self) -> tuple[float, float]:
+        """Return the axial offset and radius of the intersection of the arm spheres."""
+        left, right = self.upper_lengths_m
+        span = self.upper_span_m
+        if not abs(left - right) < span < left + right:
+            raise ValueError("夹点间距必须大于两上绳长度之差的绝对值，且小于两绳长度之和")
+        offset = (left - right) * (left + right) / (2 * span)
+        radius = math.sqrt((left + right - span) * (left + right + span)
+                           * (span + left - right) * (span - left + right)) / (2 * span)
+        return offset, radius
+
     def validate(self) -> None:
+        left, right = self.upper_lengths_m
         positive = {
             "上方夹距": self.upper_span_m,
-            "上绳长度": self.upper_length_m,
+            "左上绳长度": left,
+            "右上绳长度": right,
             "下绳长度": self.lower_length_m,
             "节点质量": self.node_mass_kg,
             "摆球质量": self.ball_mass_kg,
@@ -186,13 +209,10 @@ class YPendulumParameters:
         for label, value in positive.items():
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{label}必须为正数")
-        if self.upper_length_m <= self.upper_span_m / 2:
-            raise ValueError("上绳长度必须大于夹点半距")
+        _, radius = self.junction_geometry()
         if self.initial_ball_x_m**2 + self.initial_ball_y_m**2 >= self.lower_length_m**2:
             raise ValueError("摆球初始水平偏移超过下绳长度")
-        if abs(self.initial_node_y_m) >= math.sqrt(
-            self.upper_length_m**2 - (self.upper_span_m / 2) ** 2
-        ):
+        if not abs(self.initial_node_y_m) < radius:
             raise ValueError("节点初始横向偏移超过上绳几何范围")
         if self.gravity_mps2 < 0 or self.drag_coefficient < 0 or self.air_density_kgpm3 < 0:
             raise ValueError("重力、阻力系数和空气密度必须为非负数")
@@ -209,12 +229,10 @@ class YPendulumParameters:
 
 
 def _initial_y_geometry(params: YPendulumParameters) -> tuple[Vector, Vector, Vector, Vector]:
-    half_span = params.upper_span_m / 2
-    radius_sq = params.upper_length_m**2 - half_span**2
-    radius = math.sqrt(radius_sq)
+    node_x, radius = params.junction_geometry()
     node_y = params.initial_node_y_m
-    node_z = -math.sqrt(max(radius_sq - node_y**2, 1e-12))
-    node = np.array([0.0, node_y, node_z], dtype=float)
+    node_z = -math.sqrt((radius - node_y) * (radius + node_y))
+    node = np.array([node_x, node_y, node_z], dtype=float)
     node_velocity = np.array(
         [0.0, params.initial_node_vy_mps, -node_y * params.initial_node_vy_mps / node_z],
         dtype=float,
@@ -239,6 +257,7 @@ def build_y_pendulum_scene(params: YPendulumParameters) -> MechanicsScene:
     params.validate()
     node, node_velocity, ball, ball_velocity = _initial_y_geometry(params)
     half_span = params.upper_span_m / 2
+    left, right = params.upper_lengths_m
     anchors = ((-half_span, 0.0, 0.0), (half_span, 0.0, 0.0))
     ball_area = math.pi * (params.ball_diameter_m / 2) ** 2
     points = (
@@ -247,11 +266,11 @@ def build_y_pendulum_scene(params: YPendulumParameters) -> MechanicsScene:
     )
     strings = (
         StringElement(
-            "左上绳", None, 0, params.upper_length_m, params.upper_stiffness_Npm,
+            "左上绳", None, 0, left, params.upper_stiffness_Npm,
             params.string_damping_Nspm, True, anchor_a_m=anchors[0],
         ),
         StringElement(
-            "右上绳", None, 0, params.upper_length_m, params.upper_stiffness_Npm,
+            "右上绳", None, 0, right, params.upper_stiffness_Npm,
             params.string_damping_Nspm, True, anchor_a_m=anchors[1],
         ),
         StringElement(
@@ -325,7 +344,7 @@ def _forces_and_diagnostics(scene: MechanicsScene, t: float, state: Vector) -> t
         )
         tension = spring.stiffness_Npm * (length - spring.rest_length_m) + spring.damping_Nspm * relative_speed
         if spring.tensile_only:
-            tension = max(0.0, tension)
+            tension = max(0.0, tension) if length >= spring.rest_length_m else 0.0
         tensions[i] = tension
         force = tension * direction
         if spring.a is not None:
@@ -370,6 +389,8 @@ def _energy(scene: MechanicsScene, state: Vector, lengths: np.ndarray) -> tuple[
         potential += point.mass_kg * scene.gravity_mps2 * float(position[2])
     for spring, length in zip(scene.strings, lengths):
         extension = length - spring.rest_length_m
+        if spring.tensile_only:
+            extension = max(0.0, extension)
         potential += 0.5 * spring.stiffness_Npm * extension * extension
     return kinetic, potential
 

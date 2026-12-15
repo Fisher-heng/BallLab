@@ -1,7 +1,6 @@
 """Tk window for the 3-D mechanics simulator."""
 from __future__ import annotations
 
-from dataclasses import asdict
 import queue
 import threading
 import tkinter as tk
@@ -21,8 +20,10 @@ class SimulationWindow(tk.Toplevel):
     def __init__(self, parent: tk.Misc):
         super().__init__(parent)
         self.title("BallLab 模拟器 · 三维 Y 形摆与力学器件")
-        self.geometry("1480x920")
-        self.minsize(1180, 720)
+        width = min(1480, self.winfo_screenwidth() - 50)
+        height = min(920, self.winfo_screenheight() - 100)
+        self.geometry(f"{width}x{height}")
+        self.minsize(850, 500)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.result: SimulationResult | None = None
         self.queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -42,12 +43,13 @@ class SimulationWindow(tk.Toplevel):
         self.vars = self._make_variables()
         self._build_ui()
         self._draw_empty()
-        self.after(80, self._poll_queue)
+        self.poll_id = self.after(80, self._poll_queue)
 
     def _make_variables(self) -> dict[str, tk.Variable]:
         return {
             "upper_span_cm": tk.StringVar(value="40"),
-            "upper_length_cm": tk.StringVar(value="34"),
+            "left_length_cm": tk.StringVar(value="34"),
+            "right_length_cm": tk.StringVar(value="34"),
             "lower_length_cm": tk.StringVar(value="55"),
             "node_mass_g": tk.StringVar(value="20"),
             "ball_mass_g": tk.StringVar(value="30"),
@@ -76,26 +78,43 @@ class SimulationWindow(tk.Toplevel):
         }
 
     def _build_ui(self) -> None:
+        actions = ttk.Frame(self, padding=(14, 10, 14, 4))
+        actions.pack(fill="x")
+        self.start_button = tk.Button(
+            actions, text="▶  开始模拟", command=self.start_simulation,
+            bg="#075bc4", fg="white", activebackground="#064594", activeforeground="white",
+            font=("Microsoft YaHei", 13, "bold"), padx=22, pady=7, relief="flat", cursor="hand2",
+        )
+        self.start_button.pack(side="left", padx=(0, 10))
+        ttk.Button(actions, text="播放 / 暂停", command=self.toggle_play).pack(side="left")
+        ttk.Button(actions, text="重置视角", command=self._draw_current).pack(side="left", padx=6)
+        ttk.Label(actions, textvariable=self.vars["status"], wraplength=420).pack(side="left", padx=6)
+
         body = ttk.Panedwindow(self, orient="horizontal")
-        body.pack(fill="both", expand=True, padx=8, pady=8)
-        controls = ttk.Frame(body, padding=8)
+        body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        sidebar = ttk.Frame(body)
         view = ttk.Frame(body, padding=8)
-        body.add(controls, weight=0)
+        body.add(sidebar, weight=0)
         body.add(view, weight=1)
+        panel = tk.Canvas(sidebar, highlightthickness=0, width=380, height=320)
+        scrollbar = ttk.Scrollbar(sidebar, orient="vertical", command=panel.yview)
+        scrollbar.pack(side="right", fill="y")
+        panel.configure(yscrollcommand=scrollbar.set)
+        panel.pack(fill="both", expand=True)
+        controls = ttk.Frame(panel, padding=6)
+        inner = panel.create_window(0, 0, anchor="nw", window=controls)
+        controls.bind("<Configure>", lambda event: panel.configure(scrollregion=panel.bbox("all")))
+        panel.bind("<Configure>", lambda event: panel.itemconfigure(inner, width=event.width))
 
-        title = ttk.Label(controls, text="三维力学模拟器", font=("Microsoft YaHei", 16, "bold"))
-        title.pack(anchor="w")
-        ttk.Label(
-            controls,
-            text="当前模型是三维质点—绳系统。节点和摆球有质量，绳子可拉伸，含重力、空气阻力和电机周期力。",
-            wraplength=360,
-            foreground="#475569",
-            justify="left",
-        ).pack(anchor="w", pady=(4, 10))
+        def scroll_parameters(event: tk.Event) -> None:
+            if str(event.widget).startswith(str(panel)):
+                panel.yview_scroll(-int(event.delta / 120), "units")
 
+        self.bind("<MouseWheel>", scroll_parameters)
         self._build_section(controls, "Y 形摆几何与质量", [
             ("夹点间距 / cm", "upper_span_cm"),
-            ("上绳长度 / cm", "upper_length_cm"),
+            ("左上绳长度 / cm", "left_length_cm"),
+            ("右上绳长度 / cm", "right_length_cm"),
             ("下绳长度 / cm", "lower_length_cm"),
             ("节点质量 / g", "node_mass_g"),
             ("摆球质量 / g", "ball_mass_g"),
@@ -103,6 +122,13 @@ class SimulationWindow(tk.Toplevel):
             ("下绳刚度 / N·m⁻¹", "lower_stiffness"),
             ("绳阻尼 / N·s·m⁻¹", "string_damping"),
         ])
+
+        self.geometry_info = tk.StringVar()
+        ttk.Label(controls, textvariable=self.geometry_info, foreground="#12528c",
+                  wraplength=345, justify="left").pack(anchor="w", padx=6, pady=(0, 6))
+        for key in ("upper_span_cm", "left_length_cm", "right_length_cm"):
+            self.vars[key].trace_add("write", self._update_geometry)
+        self._update_geometry()
 
         physics = ttk.LabelFrame(controls, text="环境与初始状态", padding=8)
         physics.pack(fill="x", pady=5)
@@ -136,23 +162,16 @@ class SimulationWindow(tk.Toplevel):
 
         devices = ttk.LabelFrame(controls, text="场景器件库", padding=8)
         devices.pack(fill="x", pady=5)
-        ttk.Label(devices, text="勾选后会自动加入三维场景。电机同时参与 Y 形摆动力学。", wraplength=330, foreground="#64748b", justify="left").pack(anchor="w")
-        for name, var in self.device_vars.items():
-            ttk.Checkbutton(devices, text=name, variable=var).pack(side="left", padx=(0, 8), pady=5)
-        ttk.Label(devices, text="桌面、斜面、导轨、小车当前用于场景搭建与可视化，后续可接入对应接触力模型。", wraplength=330, foreground="#64748b", justify="left").pack(anchor="w")
-
-        run = ttk.LabelFrame(controls, text="积分与播放", padding=8)
-        run.pack(fill="x", pady=5)
-        self._row_entry(run, 0, "模拟时长 / s", "duration")
-        self._row_entry(run, 1, "积分步长 / ms", "dt_ms")
-        buttons = ttk.Frame(run)
-        buttons.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        ttk.Button(buttons, text="开始模拟", command=self.start_simulation).pack(side="left")
-        ttk.Button(buttons, text="播放 / 暂停", command=self.toggle_play).pack(side="left", padx=4)
-        ttk.Button(buttons, text="重置视角", command=self._draw_current).pack(side="left")
-
-        ttk.Label(controls, textvariable=self.vars["status"], wraplength=350, foreground="#334155", justify="left").pack(anchor="w", pady=(6, 0))
-        ttk.Label(controls, textvariable=self.vars["frame_status"], wraplength=350, foreground="#64748b", justify="left").pack(anchor="w", pady=(2, 0))
+        for i, (name, var) in enumerate(self.device_vars.items()):
+            ttk.Checkbutton(devices, text=name, variable=var).grid(row=i // 3, column=i % 3, sticky="w", pady=4)
+        ttk.Label(devices, text="电机参与动力学计算，其他器件用于场景展示。",
+                  wraplength=315, foreground="#475569").grid(row=2, column=0, columnspan=3, sticky="w")
+        self._build_section(controls, "积分设置", [
+            ("模拟时长 / s", "duration"),
+            ("积分步长 / ms", "dt_ms"),
+        ])
+        controls.update_idletasks()
+        panel.configure(width=max(380, controls.winfo_reqwidth()))
 
         view.columnconfigure(0, weight=1)
         view.rowconfigure(1, weight=1)
@@ -164,7 +183,29 @@ class SimulationWindow(tk.Toplevel):
         self.canvas.get_tk_widget().grid(row=1, column=0, sticky="nsew")
         toolbar = NavigationToolbar2Tk(self.canvas, view, pack_toolbar=False)
         toolbar.grid(row=2, column=0, sticky="ew")
+        ttk.Label(view, textvariable=self.vars["frame_status"]).grid(row=3, column=0, sticky="w")
         toolbar.update()
+
+    def _arm_parameters(self) -> dict[str, float]:
+        return {
+            "upper_span_m": self._float("upper_span_cm", "夹点间距") / 100,
+            "left_upper_length_m": self._float("left_length_cm", "左上绳长度") / 100,
+            "right_upper_length_m": self._float("right_length_cm", "右上绳长度") / 100,
+        }
+
+    def _update_geometry(self, *_args: str) -> None:
+        try:
+            params = YPendulumParameters(**self._arm_parameters())
+            params.validate()
+            offset, height = params.junction_geometry()
+        except ValueError as exc:
+            self.geometry_info.set(str(exc))
+            return
+        left, right = params.upper_lengths_m
+        self.geometry_info.set(
+            f"左∶右 = 1∶{right / left:.3f}    节点偏移 {offset * 100:+.2f} cm\n"
+            f"几何垂高 {height * 100:.2f} cm  ·  向右为正"
+        )
 
     def _build_section(self, parent: ttk.Frame, title: str, rows: list[tuple[str, str]]) -> None:
         frame = ttk.LabelFrame(parent, text=title, padding=8)
@@ -188,8 +229,7 @@ class SimulationWindow(tk.Toplevel):
 
     def _read_parameters(self) -> YPendulumParameters:
         return YPendulumParameters(
-            upper_span_m=self._float("upper_span_cm", "夹点间距") / 100,
-            upper_length_m=self._float("upper_length_cm", "上绳长度") / 100,
+            **self._arm_parameters(),
             lower_length_m=self._float("lower_length_cm", "下绳长度") / 100,
             node_mass_kg=self._float("node_mass_g", "节点质量") / 1000,
             ball_mass_kg=self._float("ball_mass_g", "摆球质量") / 1000,
@@ -225,6 +265,7 @@ class SimulationWindow(tk.Toplevel):
         except ValueError as exc:
             messagebox.showerror("参数无效", str(exc), parent=self)
             return
+        self.start_button.configure(text="计算中…", state="disabled")
         self.result = None
         self.parameters = params
         self.playing = False
@@ -248,10 +289,13 @@ class SimulationWindow(tk.Toplevel):
         except queue.Empty:
             self.poll_id = self.after(80, self._poll_queue)
             return
+        self.start_button.configure(text="▶  开始模拟", state="normal")
         if kind == "ok":
             self.result = payload  # type: ignore[assignment]
             self.frame_index = 0
-            self.vars["status"].set("模拟完成。可旋转三维视图，或点击播放查看节点—摆球运动。")
+            slack = self.result.string_lengths_m[:, :2] < np.array(self.parameters.upper_lengths_m) - 1e-6
+            status = "模拟完成。上绳出现松弛，请检查臂长和释放幅度。" if slack.any() else "模拟完成，可拖动旋转三维视图。"
+            self.vars["status"].set(status)
             self._draw_current()
             self.playing = True
             self._schedule_tick()
@@ -301,10 +345,13 @@ class SimulationWindow(tk.Toplevel):
         params = self.parameters or self._read_parameters()
         self.ax3d.clear()
         self.ax2d.clear()
+        self.ax3d.set_axis_on()
+        self.ax2d.set_axis_on()
         self._draw_scene_devices(params, result, index)
         self._draw_motion(result, index)
         self._draw_projection(result, index)
-        self.canvas.draw_idle()
+        # Finish rendering before scheduling another frame so controls stay responsive.
+        self.canvas.draw()
 
     def _draw_scene_devices(self, params: YPendulumParameters, result: SimulationResult, index: int) -> None:
         upper = params.upper_span_m / 2
@@ -312,15 +359,17 @@ class SimulationWindow(tk.Toplevel):
         ball = positions[:, 1]
         z_min = float(np.nanmin(ball[:, 2])) - 0.06
         z_max = 0.08
-        radius = max(params.upper_span_m, params.lower_length_m) * 0.8
+        radius = max(params.upper_span_m * 0.8, params.lower_length_m * 0.8,
+                     1.08 * float(np.max(np.abs(positions[:, :, :2]))))
         self.ax3d.set_xlim(-radius, radius)
         self.ax3d.set_ylim(-radius, radius)
         self.ax3d.set_zlim(z_min, z_max)
-        self.ax3d.set_box_aspect((1.2, 1.2, 1.0))
+        self.ax3d.set_box_aspect((2 * radius, 2 * radius, z_max - z_min))
         self.ax3d.set_xlabel("x / m")
         self.ax3d.set_ylabel("y / m")
         self.ax3d.set_zlabel("z / m")
-        self.ax3d.set_title("Y 形摆三维运动")
+        left, right = params.upper_lengths_m
+        self.ax3d.set_title(f"Y 形摆  ·  左 {left * 100:g} cm  /  右 {right * 100:g} cm")
 
         anchors = np.array([[-upper, 0, 0], [upper, 0, 0]])
         self.ax3d.plot(anchors[:, 0], anchors[:, 1], anchors[:, 2], color="#334155", linewidth=5, label="上方横梁")
@@ -361,7 +410,9 @@ class SimulationWindow(tk.Toplevel):
         self.ax3d.legend(loc="upper left", fontsize=8)
 
     def _draw_projection(self, result: SimulationResult, index: int) -> None:
-        path = result.positions_m[: index + 1, 1]
+        full = result.positions_m[:, 1]
+        self.ax2d.plot(full[:, 0], full[:, 1], color="#cbd5e1", linewidth=0.9)
+        path = full[: index + 1]
         self.ax2d.plot(path[:, 0], path[:, 1], color="#2563eb", linewidth=1.2)
         self.ax2d.scatter([path[-1, 0]], [path[-1, 1]], color="#dc2626", s=32)
         self.ax2d.set_xlabel("x / m")
