@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from balllab.resonance import Settings, analyze, cycle_pair
+from balllab.resonance import Settings, analyze, analyze_offsets, cycle_pair
 from balllab.resonance_scan import scan
 
 
@@ -13,6 +13,42 @@ class ResonanceTests(unittest.TestCase):
     def signal(self, fx=1.5, fy=1., duration=45., fps=30):
         t = np.arange(0, duration, 1/fps)
         return t, 40*np.cos(tau*fx*t+.35), 30*np.cos(tau*fy*t-.2)
+
+    def test_offset_errors_use_shared_window_scales(self):
+        t, x, y = self.signal(2.017, 1., fps=60)
+        x *= np.exp(-.015*t)
+        raw = analyze_offsets(t, x, y)
+        normalized = analyze_offsets(t, x, y, normalize=True)
+        stretched = analyze_offsets(t, 7*x+100, y-20, normalize=True)
+        self.assertEqual(set(normalized['summary']), {'trajectory_error', 'end_error'})
+        self.assertEqual(set(normalized['cycles'][0]), {'start_s', 'trajectory_error', 'end_error'})
+        self.assertTrue(normalized['settings']['normalized'])
+        self.assertEqual(normalized['settings']['period_s'], raw['settings']['period_s'])
+        for key in normalized['summary']:
+            self.assertNotAlmostEqual(raw['summary'][key], normalized['summary'][key], places=5)
+            self.assertAlmostEqual(normalized['summary'][key], stretched['summary'][key], places=10)
+        # Compare directly to scaling the axes once across the full window.
+        ax, ay = np.diff(np.percentile([x, y], [2, 98], axis=1), axis=0)[0] / 2
+        expected = analyze(t, x*40/ax, y*40/ay, Settings(2, 1), sensitivity=False)
+        for key, value in normalized['summary'].items():
+            self.assertAlmostEqual(value, expected['summary'][key], places=10)
+        json.dumps(normalized, allow_nan=False)
+
+    def test_offsets_preserve_raw_results_and_missing_cycles(self):
+        t, x, y = self.signal(2.02, 1., fps=60)
+        x[(t > 8) & (t < 12)] = np.nan
+        original = x.copy()
+        previous = analyze(t, x, y, Settings(2, 1), sensitivity=False)
+        for mode in (True, False):
+            report = analyze_offsets(t, x, y, normalize=mode)
+            self.assertIsNone(report['cycles'][10]['trajectory_error'])
+            self.assertIsNone(report['cycles'][10]['end_error'])
+            self.assertIsNone(report['cycles'][-1]['trajectory_error'])
+            self.assertIsNotNone(report['cycles'][-1]['end_error'])
+            np.testing.assert_equal(x, original)
+            if not mode:
+                for key, value in report['summary'].items():
+                    self.assertAlmostEqual(value, previous['summary'][key])
 
     def test_target_ratio_and_combination_phase(self):
         t, x, y = self.signal()

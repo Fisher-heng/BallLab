@@ -66,7 +66,14 @@ def cycle_pair(t, xy, start, period, dt=None):
     return _align(t, xy, grid), _align(t, xy, grid + period)
 
 
-def _cycles(t, xy, period, scale, settings, epsilon):
+def _cycles(t, xy, period, *, normalize=False, settings=None, scale=1., epsilon=0.):
+    # Use one scale per axis for the entire window. Keep signal thresholds in pixels.
+    weights = np.ones(2)
+    if normalize:
+        amplitude = _amplitude(xy[np.isfinite(xy).all(axis=1)])
+        if np.min(amplitude) < .5:
+            raise ValueError('两轴振幅均需达到 0.5 像素才能归一化，请调整分析时段。')
+        weights = 1 / amplitude
     rows = []
     count = int((t[-1] - t[0] + 1e-9) / period)
     dt = np.median(np.diff(t))
@@ -75,30 +82,36 @@ def _cycles(t, xy, period, scale, settings, epsilon):
         a, b = cycle_pair(t, xy, start, period, dt)
         valid_a = np.isfinite(a).all(axis=1)
         paired = valid_a & np.isfinite(b).all(axis=1)
-        row = dict(start_s=start, coverage=valid_a.mean(), pair_coverage=paired.mean(),
-                   distance=None, end_error=None, score=None, trajectory_error=None,
-                   shape_error=None, harmonic_error=None)
+        row = dict(start_s=start, end_error=None, trajectory_error=None)
+        if settings is not None:
+            row.update(coverage=valid_a.mean(), pair_coverage=paired.mean(), distance=None,
+                       score=None, shape_error=None, harmonic_error=None)
         rows.append(row)
         if valid_a.mean() < .8:
             continue
         ax, ay = _amplitude(a[valid_a])
-        amp = np.hypot(ax, ay)
         if min(ax, ay) < .5:
             continue
-        row['harmonic_error'] = 2 * ax / amp * abs(np.sin(pi * settings.q * epsilon))
+        amp = np.linalg.norm(weights * [ax, ay])
+        if settings is not None:
+            row['harmonic_error'] = 2 * ax / amp * abs(np.sin(pi * settings.q * epsilon))
         if paired[0]:
-            distance = np.linalg.norm(b[0] - a[0])
-            row['distance'] = distance / scale
+            distance = np.linalg.norm((b[0] - a[0]) * weights)
             row['end_error'] = distance / amp
-            row['score'] = 100 * np.exp(-min(30., row['end_error'] / settings.score_scale)**2)
+            if settings is not None:
+                row['distance'] = distance / scale
+                row['score'] = 100 * np.exp(-min(30., row['end_error'] / settings.score_scale)**2)
         if i + 1 >= count or paired.mean() < .8:
             continue
-        x1, x2 = a[paired], b[paired]
+        x1, x2 = a[paired] * weights, b[paired] * weights
         denom = np.linalg.norm(x1 - x1.mean(axis=0))
+        if denom <= 0:
+            continue
         row['trajectory_error'] = np.linalg.norm(x2 - x1) / denom
-        n1, n2 = _normalized(x1), _normalized(x2)
-        if n1 is not None and n2 is not None:
-            row['shape_error'] = np.linalg.norm(n2 - n1) / np.linalg.norm(n1)
+        if settings is not None:
+            n1, n2 = _normalized(x1), _normalized(x2)
+            if n1 is not None and n2 is not None:
+                row['shape_error'] = np.linalg.norm(n2 - n1) / np.linalg.norm(n1)
     return rows
 
 
@@ -247,8 +260,7 @@ def _adler(segments):
                         for (a, v), f in zip(rows, predicted)])
 
 
-def analyze(t, x, y, settings=Settings(), scale=1., unit='px', sensitivity=True):
-    """Analyze one time range. Pass rotated, y-up pixel coordinates, before display filters."""
+def _measure(t, x, y):
     t = np.asarray(t, float)
     xy = np.column_stack((x, y)).astype(float)
     if len(t) < 24 or xy.shape != (len(t), 2) or not np.isfinite(t).all():
@@ -256,8 +268,6 @@ def analyze(t, x, y, settings=Settings(), scale=1., unit='px', sensitivity=True)
     dt = np.median(np.diff(t))
     if dt <= 0 or np.max(abs(np.diff(t) - dt)) > .1 * dt:
         raise ValueError('时间轴须等间隔递增，缺失帧请保留空值。')
-    if not np.isfinite(scale) or scale <= 0:
-        raise ValueError('长度比例须为有限正数。')
     observed = np.isfinite(xy).all(axis=1)
     xy[~observed] = np.nan
     freq_data = [fill_short_gaps_for_frequency(t, axis) for axis in xy.T]
@@ -265,10 +275,40 @@ def analyze(t, x, y, settings=Settings(), scale=1., unit='px', sensitivity=True)
     fx, fy = [dominant_frequency(t[run], axis[run]) for axis in freq_data]
     if not fx or not fy or np.ptp(t[run]) * min(fx, fy) < 3:
         raise ValueError('两轴均需可辨认的振荡和至少三个慢轴周期。请检查失跟、坐标方向和时长。')
+    return t, xy, observed, fx, fy
+
+
+def _medians(cycles, keys):
+    results = {}
+    for key in keys:
+        values = [row[key] for row in cycles if row[key] is not None]
+        results[key] = float(np.median(values)) if values else None
+    return results
+
+
+def analyze_offsets(t, x, y, settings=Settings(2, 1), normalize=False):
+    """Return only recurrence errors for the desktop report, as fractions."""
+    t, xy, _, _, fy = _measure(t, x, y)
+    period = settings.q / fy
+    cycles = _cycles(t, xy, period, normalize=normalize)
+    if not cycles:
+        raise ValueError('分析时段未覆盖一个共同周期，请延长选窗或核对频率比。')
+    summary = _medians(cycles, ('trajectory_error', 'end_error'))
+    return dict(settings=dict(p=settings.p, q=settings.q, normalized=normalize,
+                              start_s=t[0], end_s=t[-1], period_s=period),
+                summary=summary, cycles=cycles)
+
+
+def analyze(t, x, y, settings=Settings(), scale=1., unit='px', sensitivity=True):
+    """Full diagnostics for existing Python callers and offline simulation scripts."""
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError('长度比例须为有限正数。')
+    t, xy, observed, fx, fy = _measure(t, x, y)
+    dt = np.median(np.diff(t))
     period = settings.q / fy
     epsilon = fx / fy - settings.p / settings.q
     delta = settings.q * fx - settings.p * fy
-    cycles = _cycles(t, xy, period, scale, settings, epsilon)
+    cycles = _cycles(t, xy, period, settings=settings, scale=scale, epsilon=epsilon)
     segments, span, half = _local_phases(t, xy, fx, fy, settings)
     stats, samples, slips, intervals = _phase_stats(segments, span, settings, scale)
     initial = samples[0] if samples and samples[0]['time_s'] <= t[0] + half + dt else None
@@ -279,9 +319,8 @@ def analyze(t, x, y, settings=Settings(), scale=1., unit='px', sensitivity=True)
                  initial_amplitude=np.hypot(initial['ax'], initial['ay']) if initial else None,
                  initial_psi_rad=initial['psi_rad'] if initial else None,
                  initial_time_s=initial['time_s'] if initial else None)
-    for key in ('distance', 'end_error', 'score', 'trajectory_error', 'shape_error', 'harmonic_error'):
-        values = [row[key] for row in cycles if row[key] is not None]
-        stats[key] = np.median(values) if values else None
+    stats.update(_medians(cycles, ('distance', 'end_error', 'score', 'trajectory_error',
+                                   'shape_error', 'harmonic_error')))
     windows = []
     if sensitivity:
         for seconds in (10, 20, 40):

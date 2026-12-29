@@ -212,7 +212,6 @@ class BallLab(tk.Tk):
         self.rotations = {}
         self.axis_references = {}
         self.length_references = {}
-        self.scan_metadata = {}
         self.resonance_window = None
         self.current = None
         self.events = queue.Queue()
@@ -259,7 +258,7 @@ class BallLab(tk.Tk):
         style = ttk.Style(self)
         style.configure('Report.TButton', foreground='white', background='#1557a6', font=('Microsoft YaHei', 10, 'bold'))
         style.map('Report.TButton', background=[('active', '#104687')])
-        ttk.Button(top, text='闭合与锁相分析', style='Report.TButton', command=self.open_resonance).pack(side='right')
+        ttk.Button(top, text='偏移分析', style='Report.TButton', command=self.open_resonance).pack(side='right')
         body = ttk.Panedwindow(self, orient='horizontal')
         body.pack(fill='both', expand=True, padx=10)
         left_shell, right = ttk.Frame(body), ttk.Frame(body, padding=8)
@@ -442,7 +441,7 @@ class BallLab(tk.Tk):
         keep = [p for p in self.paths if p not in removed]
         for p in removed:
             for d in (self.configs, self.results, self.result_configs, self.windows, self.choices, self.rotations,
-                      self.axis_references, self.length_references, self.scan_metadata,
+                      self.axis_references, self.length_references,
                       self.ai_states, self.seed_sources, self.analysis_seed_sources, self.result_seed_sources):
                 d.pop(p, None)
         self.tree.delete(*self.tree.get_children())
@@ -1049,7 +1048,7 @@ class BallLab(tk.Tk):
         SimulationWindow(self)
 
     def help(self):
-        messagebox.showinfo('快速上手', '1. 添加多个视频或整个文件夹。\n2. 推荐为每个视频“框选区域 / 小球”：拖框包含全部运动轨迹，再单击球心。\n3. 自动模式适合固定相机和明显运动；背景复杂时用深色 / 亮色 / 彩色模式。\n4. 开始分析。下方拖动时间条的两端；也可输入精确起止时间。\n5. 自动配平寻找 x、y 各自接近整数周期的窗口，不改变真实频率。\n6. 归一化统一两轴振幅；5 点平滑会影响高频细节，默认关闭。\n7. 导出 PNG 和 CSV。原始 CSV 保留像素坐标与缺失值。\n8. 点击右上角“三维模拟器”，可输入 Y 形摆参数，加入节点质量、三维绳约束近似、空气阻力和电机周期驱动。\n9. 分析完成后点“闭合与锁相分析”，设置目标频率比并勾选图表。跨视频扫描请逐段填写独立测得的小振幅基准频率。\n\n拍摄建议：固定相机，尽量正对摆动平面；背景简洁、照明均匀，多记录若干周期。自动识别可能把其他运动物体当成球，必须检查结果。\n本软件不做透视矫正，不保证任意视频都可自动识别。')
+        messagebox.showinfo('快速上手', '1. 添加多个视频或整个文件夹。\n2. 推荐为每个视频“框选区域 / 小球”：拖框包含全部运动轨迹，再单击球心。\n3. 自动模式适合固定相机和明显运动；背景复杂时用深色 / 亮色 / 彩色模式。\n4. 开始分析。下方拖动时间条的两端；也可输入精确起止时间。\n5. 自动配平寻找 x、y 各自接近整数周期的窗口，不改变真实频率。\n6. 归一化统一两轴振幅；5 点平滑会影响高频细节，默认关闭。\n7. 导出 PNG 和 CSV。原始 CSV 保留像素坐标与缺失值。\n8. 点击右上角“三维模拟器”，可输入 Y 形摆参数，加入节点质量、三维绳约束近似、空气阻力和电机周期驱动。\n9. 分析完成后点“偏移分析”，设置目标频率比，查看整周期误差和端点误差。勾选“振幅归一化”可按两轴各自的振幅重新计算。\n\n拍摄建议：固定相机，尽量正对摆动平面；背景简洁、照明均匀，多记录若干周期。自动识别可能把其他运动物体当成球，必须检查结果。\n本软件不做透视矫正，不保证任意视频都可自动识别。')
 
     def close(self):
         if self.running and not messagebox.askyesno('退出', '分析仍在进行，确定停止并退出？未导出的结果不会保存。'):
